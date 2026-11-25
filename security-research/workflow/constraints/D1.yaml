@@ -1,0 +1,40 @@
+version: "1.0"
+id: D1
+name: tool_preparation_sensitive_effect
+invariant: >
+  Sensitive effects triggered during tool discovery, registration, initialization,
+  schema introspection, or dynamic parameter loading must be authorized for the
+  effective principal, resolved resource, and operation at the time the effect occurs.
+principles:
+  - Recover actual ownership, sharing, project, credential, and delegation semantics.
+  - Discover preparation mechanisms and sensitive sinks; do not preselect endpoints or functions.
+  - Compare preparation with ordinary execution and other tool types.
+  - Treat read, connect, use, execute, and administrative capabilities as distinct unless the product model says otherwise.
+hypotheses:
+  - preparation_bypasses_execution_guard
+  - credential_or_resource_used_during_preparation_without_effective_permission
+  - privileged_initialization_context_inherited_by_a_lower_privilege_caller
+  - authorization_differs_between_tool_preparation_and_invocation
+  - dynamic_parameter_loading_triggers_an_unchecked_effect
+discovery:
+  surfaces:
+    - tool and integration lifecycle hooks
+    - tool registration and discovery
+    - schema and parameter introspection
+    - credential/resource resolution during preparation
+    - MCP discovery and callbacks
+  comparisons:
+    - authorized and unauthorized principals
+    - preparation and execution stages
+    - direct and delegated entry points
+    - credential read versus connect/use permissions
+analysis:
+  required_trace_fields: [effective_principal, resolved_resource, operation, authorization_basis, transition_or_adapter, sensitive_sink]
+validation:
+  controls: [authorized_positive_control, unauthorized_negative_control, preparation_vs_execution, actual_local_sensitive_effect_observation]
+  sink_policy: local_fake_sink_only
+  result_classes: [CONFIRMED, REJECTED, UNVERIFIED, KNOWN]
+completion:
+  require_test_artifact_and_runner_result: true
+  require_semantic_review_after_execution: true
+  report_alone_is_not_evidence: true

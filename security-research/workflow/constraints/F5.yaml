@@ -1,0 +1,39 @@
+id: F5
+name: Policy representation and execution equivalence
+family: F5
+invariant: >-
+  The target, route, origin, capability and request evaluated by policy must be semantically
+  equivalent to what the executor consumes after parsing, normalization and resolution.
+security_property: >-
+  The object, route, origin, capability and request semantics evaluated by policy must be
+  equivalent to those consumed by the executor after parsing, normalization, composition,
+  alias resolution and dispatch.
+program_model:
+  entities: [raw_input, policy_parser, policy_ast, canonicalizer, resolved_target, executor_parser, execution_ast, sink]
+  relations: [parse, normalize, compose, sign, resolve, dispatch, semantic_equivalence]
+shared_workflows: [policy_execution_equivalence, configuration_serialization_provenance]
+detection_procedure:
+  - Identify policy-side and execution-side parsers, canonicalizers, resolvers and dispatchers for the same input.
+  - Compare their semantic representations, including duplicate keys, path/host normalization, namespaces and filter composition.
+  - Follow signed or declared targets through final resolution and verify the signed/authorized identity is consumed.
+  - Use paired local inputs that policy accepts but executor interprets differently, plus benign equivalents.
+violation_conditions:
+  - Policy validates a different target, route, origin, capability or request than the executor consumes.
+  - Canonicalization/signature checks and execution parsing disagree on identity or boundaries.
+  - Namespace collision, composition precedence or evaluator semantics permits a bypass.
+false_positive_checks:
+  - Establish documented canonicalization and parser behavior for the supported input format.
+  - Confirm downstream validation rechecks the canonical final target.
+  - Check whether transformations are injective and whether ambiguous input is rejected.
+  - Distinguish intended aliases from attacker-controlled collisions.
+l2_patterns:
+  - MECH-GATE-TARGET-REPRESENTATION-MISMATCH: gate and route must identify the same target.
+  - MECH-AUTH-FILTER-COMPOSITION-CONFUSION: composed policy must preserve intended conjunction/disjunction.
+  - MECH-CAPABILITY-NAMESPACE-COLLISION: namespaced identities must be unambiguous.
+  - MECH-SIGNED-TARGET-CANONICALIZATION: signed and executed canonical targets must match.
+  - MECH-POLICY-DECLARED-RESOLVED-DIVERGENCE: declaration must equal final resolved execution object.
+  - MECH-POLICY-EVALUATOR-SEMANTIC-DIVERGENCE: evaluator and executor semantics must agree.
+typical_trigger_paths:
+  - raw target -> policy parser/canonicalizer -> allow -> different executor parse -> protected sink
+  - signed/declared target -> alias or namespace resolution -> different final recipient/capability
+  - combined filters -> precedence/duplicate interpretation mismatch -> overly broad allow

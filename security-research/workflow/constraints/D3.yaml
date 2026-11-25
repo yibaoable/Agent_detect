@@ -1,0 +1,34 @@
+version: "1.0"
+id: D3
+name: cross_component_authority_continuity
+invariant: >
+  Every transition or reconstruction of execution authority across components,
+  processes, queues, callbacks, persisted state, or delegated agents must have a
+  valid authorization or delegation basis. Sensitive effects must remain within
+  the effective authorized capability scope.
+principles:
+  - Recover actual owner, sharing, project, service identity, and delegation semantics before judging identity changes.
+  - Discover execution entries and context transitions from source; do not preselect routes, classes, or functions.
+  - Track principal, resource, project scope, operation, authorization basis, and capability bounds across transitions.
+  - Judge queued-work revocation according to product semantics; identity changes alone are not findings.
+  - Build a local graph only to resolve a concrete, bounded candidate question.
+hypotheses:
+  - authorization_context_lost_replaced_or_inherited_incorrectly
+  - lower_privilege_request_continues_as_service_or_owner_without_delegation
+  - entry_points_apply_inconsistent_identity_or_authorization_rules
+  - queue_callback_resume_or_restart_reconstructs_authority_incorrectly
+  - multi_hop_delegation_expands_capability
+discovery:
+  transition_kinds: [request_to_executor, agent_to_tool_or_agent, parent_to_child_workflow, api_to_worker_or_queue, callback_or_mcp_to_executor, serialization_and_resume, sync_vs_async]
+  comparisons: [principal_at_entry_and_sink, checked_vs_effective_resource, direct_vs_delegated, admission_vs_post_state_change]
+analysis:
+  required_trace_fields: [entrypoint, principal, resource_and_project_scope, authorization_or_delegation_basis, serialized_context, reconstruction_source, component_boundary, sensitive_sink, capability_scope]
+  graph_policy: only_for_a_specific_unresolved_candidate
+validation:
+  controls: [authorized_vs_unauthorized_delegation, direct_vs_indirect, sync_vs_async, resume_or_context_reconstruction, cross_project_when_supported, local_sensitive_effect_observation]
+  sink_policy: local_fake_sink_only
+  result_classes: [CONFIRMED, REJECTED, UNVERIFIED, KNOWN]
+completion:
+  require_test_artifact_and_runner_result: true
+  require_semantic_review_after_execution: true
+  report_alone_is_not_evidence: true

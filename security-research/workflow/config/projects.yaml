@@ -1,0 +1,68 @@
+version: 1
+projects:
+  langflow:
+    path: targets/langflow
+    repository: langflow-ai/langflow
+    test:
+      runner_env: AGENT_HUNT_LANGFLOW_PYTHON
+      runner_default: python3
+      argv: [-m, pytest, -q, -s, -p, "no:cacheprovider", -p, pytest_asyncio.plugin, --confcutdir, "{test_dir}", "{test_file}"]
+      cwd: .
+      env:
+        PYTHONPATH: "{target}/src/backend/base:{target}/src/lfx/src"
+        LANGFLOW_CONFIG_DIR: "{test_workspace}/config"
+        PYTEST_DISABLE_PLUGIN_AUTOLOAD: "1"
+      result_pattern: "(?m)(\\d+) passed"
+  n8n:
+    path: targets/n8n
+    repository: n8n-io/n8n
+    test:
+      runner_env: AGENT_HUNT_N8N_PNPM
+      runner_default: pnpm
+      argv: [exec, vitest, run, --config, vitest.config.ts, "{test_file}"]
+      cwd: packages/cli
+      env: {}
+      result_pattern: "Test Files\\s+(\\d+)"
+  dify:
+    path: targets/dify
+    repository: langgenius/dify
+    test:
+      runner_env: AGENT_HUNT_DIFY_PYTHON
+      runner_default: python3
+      argv: [-m, pytest, -q, -p, "no:cacheprovider", "{test_file}"]
+      cwd: api
+      env:
+        PYTEST_DISABLE_PLUGIN_AUTOLOAD: "1"
+        DEBUG: "false"
+      result_pattern: "(?m)(\\d+) passed"
+  flowise:
+    path: targets/flowise
+    repository: FlowiseAI/Flowise
+    test:
+      runner_env: AGENT_HUNT_FLOWISE_PNPM
+      runner_default: pnpm
+      argv: [exec, jest, --runInBand, "{test_file}"]
+      cwd: packages/server
+      env: {}
+      result_pattern: 'Tests:\s+(\d+) passed'
+  openclaw:
+    path: targets/openclaw
+    repository: openclaw/openclaw
+    test:
+      runner_env: AGENT_HUNT_OPENCLAW_NODE
+      runner_default: node
+      argv: [scripts/run-vitest.mjs, run, --config, test/vitest/vitest.unit.config.ts, "{test_file}"]
+      cwd: .
+      env: {}
+      result_pattern: 'Tests\s+(\d+) passed'
+  autogpt:
+    path: targets/autogpt
+    repository: Significant-Gravitas/AutoGPT
+    test:
+      runner_env: AGENT_HUNT_AUTOGPT_PYTHON
+      runner_default: python3
+      argv: [-m, pytest, -q, -s, -p, "no:cacheprovider", -p, pytest_asyncio.plugin, "{test_file}"]
+      cwd: autogpt_platform/backend
+      env:
+        PYTEST_DISABLE_PLUGIN_AUTOLOAD: "1"
+      result_pattern: "(?m)(\\d+) passed"

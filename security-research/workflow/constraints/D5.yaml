@@ -1,0 +1,42 @@
+version: "1.0"
+id: D5
+name: tool_capability_scope_preservation
+invariant: >
+  Actual operations must remain within the permitted capability scope. Adapters, parameter
+  transformations and delegated executions must not expand authority without a valid authorization basis.
+principles:
+  - Recover the registered and effective capability semantics, including restrictions on resource, operation and destination.
+  - Discover tool adapters, MCP execution, parameter transformations and composition from source.
+  - Compare the capability checked at admission with the actual operation and destination at the sink.
+  - Account for legitimate service identities and delegation when judging scope expansion.
+hypotheses:
+  - capability_restriction_not_enforced
+  - adapter_drops_security_constraint
+  - parameter_transformation_bypasses_scope
+  - actual_destination_differs_from_checked_target
+  - runtime_capability_exceeds_registered_scope
+  - capability_expansion_through_composition
+discovery:
+  surfaces:
+    - tool and MCP adapters
+    - restricted credential use
+    - external API, file and database tools
+    - parameter transformation and destination resolution
+    - delegated and multi-tool execution chains
+  comparisons:
+    - permitted versus forbidden target
+    - permitted versus forbidden operation
+    - adapter versus direct execution
+    - original versus transformed parameter
+    - checked destination versus actual destination
+    - single tool versus composed tool chain
+analysis:
+  required_trace_fields: [principal, declared_capability, enforced_scope, transformed_parameters, resolved_destination, delegation_basis, sensitive_sink]
+validation:
+  controls: [permitted_vs_forbidden_target, permitted_vs_forbidden_operation, adapter_vs_direct_execution, transformed_parameter, indirect_destination_change, multi_tool_composition, local_sensitive_effect_observation]
+  sink_policy: local_fake_sink_only
+  result_classes: [CONFIRMED, REJECTED, UNVERIFIED, KNOWN]
+completion:
+  require_test_artifact_and_runner_result: true
+  require_semantic_review_after_execution: true
+  report_alone_is_not_evidence: true

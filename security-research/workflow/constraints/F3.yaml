@@ -1,0 +1,39 @@
+id: F3
+name: Credential and identity assertion propagation
+family: F3
+invariant: >-
+  Credentials and identity assertions retain verified issuer, principal, audience, recipient,
+  purpose, lifetime and scope at every boundary and reach only authorized destinations.
+security_property: >-
+  A credential or identity assertion must retain its verified issuer, principal, audience,
+  recipient, purpose, lifetime and delegation scope across each transport/process boundary;
+  secrets must only reach an authorized destination.
+program_model:
+  entities: [credential, assertion, issuer, principal, audience, recipient, purpose, origin, redirect, child_process, sink]
+  relations: [issue, sign, transform, forward, redirect, inherit_environment, verify, consume]
+shared_workflows: [authority_credential_provenance, configuration_serialization_provenance]
+detection_procedure:
+  - Start from credential/assertion creation and track every copy, transform, header, redirect and child-process environment.
+  - Compare signed/verified claims with the actual final recipient, origin, action, purpose and current principal.
+  - Inspect redirect behavior, credential stripping, environment inheritance and server-principal dereference.
+  - Use local fake endpoints/processes to compare allowed and cross-origin or wrong-audience delivery.
+violation_conditions:
+  - Secret/assertion reaches a caller-controlled or cross-origin recipient without explicit authorization.
+  - Audience, issuer, purpose, expiry, recipient or configuration generation is absent, stale or not verified at consumption.
+  - Redirect or child process preserves credentials beyond the original trust boundary.
+  - A client-controlled identity source is treated as an authenticated principal.
+false_positive_checks:
+  - Confirm the destination is an explicitly configured trusted recipient and the credential is intended for it.
+  - Verify independent downstream audience/scope validation and short-lived, non-replayable assertions.
+  - Distinguish public identity identifiers from bearer credentials and sensitive claims.
+  - Confirm environment values are not secret-bearing or are intentionally inherited by a trusted child.
+l2_patterns:
+  - MECH-CREDENTIAL-DESTINATION-BINDING: credentials must be bound to approved origin/destination.
+  - MECH-AUDIENCE-TARGET-CONFUSION: verified audience must equal the actual consumer.
+  - MECH-IDENTITY-CLAIM-BINDING: identity claims bind issuer, recipient, purpose and lifetime.
+  - MECH-AUTH-SOURCE-PRINCIPAL: authoritative principal comes from trusted authentication state.
+  - MECH-PROCESS-ENV-CREDENTIAL-INHERITANCE: child processes inherit only intended credentials.
+typical_trigger_paths:
+  - credential source -> configurable URL/redirect -> outbound request with secret
+  - signed identity -> wrong gateway/server or replay -> downstream accepts assertion
+  - parent environment -> untrusted/less-trusted child process -> credential-consuming sink

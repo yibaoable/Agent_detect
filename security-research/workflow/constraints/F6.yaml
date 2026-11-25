@@ -1,0 +1,41 @@
+id: F6
+name: Executable configuration and artifact integrity
+family: F6
+invariant: >-
+  Security-sensitive configuration, control input and executable artifacts preserve trusted
+  provenance and integrity from admission through validation to privileged use.
+security_property: >-
+  Security-sensitive configuration, queued control input and executable artifacts must retain
+  trusted provenance and integrity from admission through validation and use; lower-trust writers
+  cannot alter policy, process arguments, paths or control messages that later drive privileged effects.
+program_model:
+  entities: [writer_principal, config, artifact, integrity_gate, checked_bytes, executed_bytes, argv, control_message, path, process, sink]
+  relations: [write, validate, hash_or_sign, serialize, load, argument_construction, path_resolution, execute]
+shared_workflows: [configuration_serialization_provenance, state_context_lifecycle]
+detection_procedure:
+  - Trace each security-sensitive config/artifact from writers and storage through integrity checks to its final consumer.
+  - Compare checked bytes/identity with executed bytes and determine whether integrity checks are mandatory and current.
+  - Track values into argv, environment, paths, queued control channels and dynamic settings mutation.
+  - Verify writer trust, namespace/canonical path and process/network/filesystem effect with local fakes.
+violation_conditions:
+  - Integrity gate is optional, checks different bytes/identity, or can be bypassed before execution.
+  - Lower-trust input controls security policy, dangerous argv, executable path or privileged runtime settings.
+  - A control-channel message is trusted without authenticating its producer and binding it to the task.
+  - Resource identifier escapes its intended namespace or root after normalization.
+false_positive_checks:
+  - Confirm the writer is an authenticated administrator or an intended trusted control plane.
+  - Check allowlists, immutable storage, signatures, atomic replacement and mandatory verification.
+  - Verify downstream argument parsing and filesystem sandbox still constrain the effect.
+  - Confirm config mutation does not weaken an actual security decision or privileged sink.
+l2_patterns:
+  - MECH-AGENT-WRITABLE-SECURITY-CONFIG: untrusted agent writes must not alter security controls.
+  - MECH-SECURITY-POLICY-CONFIG-MUTATION: runtime updates require explicit authorized fields/actions.
+  - MECH-OPTIONAL-INTEGRITY-GATE: security-critical integrity validation must be mandatory.
+  - MECH-INTEGRITY-CHECK-INPUT-MISMATCH: validated identity/content must equal executed identity/content.
+  - MECH-UNTRUSTED-CONFIG-RUNTIME-ARGV: config-to-argv flow must preserve safe argument boundaries.
+  - MECH-TRUSTED-CONTROL-CHANNEL-INPUT: control messages require trusted task-bound provenance.
+  - MECH-RESOURCE-ID-NAMESPACE-ESCAPE: resolved resource must remain within its authorized namespace.
+typical_trigger_paths:
+  - low-trust write -> security config reload -> policy weakening -> next execution
+  - config/artifact -> optional or mismatched integrity check -> argv/process/network sink
+  - control message or resource ID -> trust/namespace confusion -> privileged action

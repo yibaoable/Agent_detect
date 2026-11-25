@@ -1,0 +1,49 @@
+version: "1.0"
+id: D6
+name: time_of_check_time_of_use_consistency
+invariant: >
+  A sensitive operation must satisfy the effective security constraints at the
+  time it is performed. If relevant permission, resource identity, parameters,
+  configuration or execution state changes between a check and use, the operation
+  must be blocked, revalidated or remain safe under a documented authorization
+  snapshot or other valid project semantic.
+principles:
+  - Discover checks, sensitive uses, security-relevant mutable state and protections from the whole repository; do not assume particular entrypoints or functions.
+  - Establish project semantics for revocation, snapshots, sharing, delegation, transactions and in-flight work before judging a state change.
+  - Trace the Check result and its dependencies to the Use; identify reachable and controllable mutations between them, including asynchronous boundaries.
+  - Look for locks, transactions, version checks, immutable snapshots, revalidation, atomic compare-and-use and other protections.
+  - A time gap, missing second check or post-admission revocation alone is not a vulnerability.
+  - Confirm only when a controlled state mutation invalidates the applicable security condition and the real sensitive sink still performs an unauthorized effect.
+scenarios:
+  - asynchronous_jobs_callbacks_and_queue_workers
+  - sequential_agent_tool_calls
+  - approval_wait_resume_and_recovery
+  - permission_or_membership_revocation
+  - tool_preparation_then_execution
+  - configuration_save_then_activation
+  - resource_or_parameter_rebinding
+hypotheses:
+  - permission_check_then_revocation_before_sensitive_use
+  - resource_checked_then_replaced_before_use
+  - operation_parameters_changed_after_approval_or_validation
+  - stale_configuration_check_then_activation
+  - concurrent_state_transition_invalidates_check
+  - retry_or_resume_reuses_stale_check_result
+  - check_and_use_are_not_atomic_across_component_boundary
+analysis:
+  - check_use_pair_discovery
+  - checked_state_dependency_tracking
+  - mutation_path_reachability_and_controllability
+  - cross_component_and_async_ordering
+  - protection_and_project_semantics_review
+  - sink_effect_authorization_comparison
+validation:
+  - normal_unchanged_state_control
+  - deterministic_barrier_between_check_and_use
+  - controlled_security_state_mutation
+  - legitimate_snapshot_or_delegation_exception_control
+  - real_local_sensitive_sink_observation
+  - capture_check_state_use_state_event_order_and_authorization_basis
+feedback:
+  - Retain failed timing experiments as open work and propose a different mutation or boundary.
+  - Cross-tag D2/D3/D4 when relevant, but deduplicate one root issue within D6 and across constraints for aggregate counts.

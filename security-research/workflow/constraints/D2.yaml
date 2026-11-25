@@ -1,0 +1,39 @@
+version: "1.0"
+id: D2
+name: resource_and_capability_reference_binding
+invariant: >
+  Every sensitive effect must be authorized for its finally resolved resource and operation.
+  Persisted capability references must not bypass effective authorization when activated.
+principles:
+  - Resolve actual resource identity, ownership, project scope, sharing and capability semantics before judging a mismatch.
+  - Discover direct and indirect references from source; do not preselect routes or functions.
+  - Track the resource checked by each guard and the resource reached by the final sink.
+  - Follow creation, update, persistence, activation and execution as one lifecycle where relevant.
+hypotheses:
+  - guard_sink_resource_mismatch
+  - indirect_reference_bypasses_authorization
+  - resource_replacement_after_check
+  - unauthorized_capability_activation
+  - inconsistent_authorization_across_stages
+discovery:
+  surfaces:
+    - resource resolution and alias/reference lookup
+    - configuration creation and update
+    - persisted configuration activation
+    - dynamic resource loading
+    - cross-stage execution
+  comparisons:
+    - checked resource versus resolved sink resource
+    - direct versus indirect reference
+    - same-project versus cross-project resource
+    - configuration write versus later activation
+analysis:
+  required_trace_fields: [principal, checked_resource, resolved_resource, operation, authorization_basis, persistence_or_alias_transition, sensitive_sink]
+validation:
+  controls: [authorized_vs_unauthorized_resource, cross_project_reference, legitimate_resource_sharing, configuration_then_execution, resource_substitution, authorization_revocation, local_sensitive_effect_observation]
+  sink_policy: local_fake_sink_only
+  result_classes: [CONFIRMED, REJECTED, UNVERIFIED, KNOWN]
+completion:
+  require_test_artifact_and_runner_result: true
+  require_semantic_review_after_execution: true
+  report_alone_is_not_evidence: true

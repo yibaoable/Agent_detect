@@ -1,0 +1,47 @@
+version: 1
+# Stable mechanism keys imported from the prior D1/D3 research notes.
+# Keep entries scoped to a project and constraint; the Orchestrator hashes these keys
+# and includes the registry in the next discovery prompt.
+candidates:
+  - project: n8n
+    constraint: D1
+    id: R2-C1
+    mechanism_key: n8n-mcp-static-credential-tool-discovery
+    status: CONFIRMED
+    source: ../runs/history/state.md
+  - project: n8n
+    constraint: D3
+    id: D3-baseline-n8n-publisher-recovery
+    mechanism_key: n8n-service-trigger-publisher-identity-recovery
+    status: REJECTED
+    source: ../runs/history/D3-assessment.md
+  - project: langflow
+    constraint: D3
+    id: R4-C1
+    mechanism_key: background-admission-revoke-before-worker
+    status: UNVERIFIED
+    source: ../runs/history/state.md
+  - project: langflow
+    constraint: D3
+    id: D3-baseline-public-share-principal
+    mechanism_key: langflow-public-share-secret-scrubbed-visitor-principal
+    status: REJECTED
+    source: ../runs/history/D3-assessment.md
+  - project: langflow
+    constraint: D3
+    id: D3-baseline-hitl-resume-recheck
+    mechanism_key: hitl-resume-current-execute-recheck
+    status: REJECTED
+    source: ../runs/history/D3-assessment.md
+  - project: dify
+    constraint: D3
+    id: D3-baseline-celery-context
+    mechanism_key: dify-celery-trigger-log-tenant-principal-reconstruction
+    status: REJECTED
+    source: ../runs/history/D3-assessment.md
+  - project: flowise
+    constraint: D3
+    id: D3-baseline-mcp-delegation
+    mechanism_key: flowise-mcp-bearer-token-server-resolved-chatflow
+    status: REJECTED
+    source: ../runs/history/D3-assessment.md

@@ -1,0 +1,49 @@
+id: F1
+name: Final-effect authority coverage
+family: F1
+invariant: >-
+  Every sensitive effect must be authorized for the authenticated caller, action, final resolved
+  target, tenant/context and credential; all reachable paths preserve equivalent policy.
+security_property: >-
+  Every sensitive effect must be authorized for the authenticated caller, action, final resolved
+  target, tenant/context and credential. Authority must come from caller grants or a verified
+  delegation/share relation; every reachable resolver and dispatcher must preserve the same
+  predicate and unknown policy state must fail closed.
+program_model:
+  entities: [principal, action, request_selector, resource, capability, tenant, credential, policy_state, sink]
+  relations: [selector_to_resolver, resolver_to_final_object, caller_to_target_relation, capability_alias_or_transform, guard_dominance, policy_state_to_decision, decision_to_sink]
+  sinks: [file, database, network, tool, agent_run, secret_decryption]
+shared_workflows: [authority_credential_provenance, policy_execution_equivalence]
+detection_procedure:
+  - Start at sensitive effects and trace backward to the final object/capability and authority tuple.
+  - Resolve request selectors, aliases, transforms, namespaces, credential references and all dispatchers.
+  - Compare caller/tenant/share predicates and policy state on every path; record the exact final sink.
+  - Apply the L2-specific proof obligation below, then run a local authorized/unauthorized differential.
+violation_conditions:
+  - A caller-controlled selector reaches a foreign object without an equivalent caller/tenant/share predicate.
+  - Target owner, service principal, client metadata or an opaque credential reference is promoted to caller authority without a verified grant/delegation.
+  - A null/unknown principal selects a global/owner branch, or an invalid/unknown policy collapses to allow.
+  - Any alternate dispatcher, transformed capability, route or decorator broadens or omits the effective guard.
+false_positive_checks:
+  - Confirm product-defined public resources, explicit sharing, service principals and delegated scopes.
+  - Check for an independent downstream ACL or atomic scoped query that binds the final object.
+  - Confirm the resolved capability is the same capability and that the sink is security-sensitive.
+  - Respect intentional fail-open behavior only when policy explicitly defines it as safe and the effect remains bounded.
+l2_patterns:
+  - MECH-OBJECT-SELECTOR-CALLER-SCOPE: selector lookup must bind caller and final target.
+  - MECH-TARGET-DERIVED-AUTHORITY: target ownership must not become execution authority.
+  - MECH-CREDENTIAL-REFERENCE-SERVER-PRINCIPAL: credential references require caller-scoped dereference.
+  - MECH-NULL-PRINCIPAL-OWNER-FALLBACK: missing identity must not enter a privileged fallback.
+  - MECH-POLICY-PREDICATE-MISSING-RELATION: policy must bind actor, action and target relationship.
+  - MECH-CAPABILITY-DISPATCH-GUARD-GAP: every dispatcher must guard the final capability.
+  - MECH-CAPABILITY-SURFACE-POLICY-GAP: policy must cover alternate attachment/source surfaces.
+  - MECH-FINAL-CAPABILITY-AUTHORIZATION: authorize after alias/transform resolution.
+  - MECH-SENSITIVE-ROUTE-GUARD-COVERAGE: equivalent sensitive routes need equivalent guards.
+  - MECH-AUTH-DECORATOR-ACTION-BROADENING: declared action must not become wildcard authority.
+  - MECH-FAIL-OPEN-UNKNOWN-POLICY: invalid/unknown policy must not become allow.
+  - MECH-CLIENT-AUTHORITY-METADATA: client claims/metadata are not grants absent verification.
+typical_trigger_paths:
+  - request selector -> unscoped resolver -> foreign object -> read/write/execute
+  - target/credential metadata -> authority construction -> tool or network sink
+  - capability alias/alternate dispatcher -> missing state or scope guard -> sensitive effect
+  - absent/invalid policy state -> permissive default -> protected action

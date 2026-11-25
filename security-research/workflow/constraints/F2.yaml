@@ -1,0 +1,39 @@
+id: F2
+name: Cross-execution-domain context reuse
+family: F2
+invariant: >-
+  Reused state and execution context must remain bound to the current principal, tenant, owner,
+  runtime and security-relevant generation unless an explicit sharing/delegation contract permits reuse.
+security_property: >-
+  A context, connection, cache entry, delegated capability or resumed execution may be reused
+  only when its principal, tenant, owner, runtime and security-relevant state match the current
+  execution or an explicit product-supported delegation/snapshot relation authorizes reuse.
+program_model:
+  entities: [principal, tenant, context, connection, cache_key, delegated_scope, persisted_state, runtime, resume_loader, sink]
+  relations: [create, serialize, key, store, retrieve, delegate, resume, deliver, mutate]
+shared_workflows: [state_context_lifecycle, authority_credential_provenance, configuration_serialization_provenance]
+detection_procedure:
+  - Trace context creation through key construction, storage, lookup, serialization, delivery and final use.
+  - Compare identity/scope fields at creation and reuse; inspect TTL, invalidation and ownership checks.
+  - Follow resume from writable state through runtime reconstruction to host or tool effects.
+  - Test same-context reuse and cross-principal/tenant/runtime reuse with local controlled state.
+violation_conditions:
+  - Reuse key omits a security principal, tenant, connection or runtime discriminator.
+  - Wrapper/delegation drops a scope restriction or expands capability at a boundary.
+  - Resume trusts lower-integrity state to configure privileged execution without integrity or reauthorization.
+  - Cache validity outlives or is detached from the authority/resource generation it represents.
+false_positive_checks:
+  - Verify intentional shared-service and delegated execution semantics and their bounded scope.
+  - Confirm keys are injective or omitted dimensions are invariant/server-generated.
+  - Check immutable, authenticated snapshots and whether current-policy revalidation is required.
+  - Ensure downstream sinks independently enforce owner, tenant and runtime boundaries.
+l2_patterns:
+  - MECH-DELEGATED-SCOPE-LOSS: delegated/wrapper path must preserve the caller's ceiling.
+  - MECH-CONNECTION-SCOPE-KEY-OMISSION: connection identity key must include relevant principal/scope.
+  - MECH-RESUME-OWNER-RUNTIME-MISMATCH: resumed work must bind owner and runtime.
+  - MECH-RESUME-STATE-INTEGRITY: writable state is data, not authority.
+  - MECH-CACHE-AUTHORITY-KEY: cached authority must be keyed and invalidated by its full security context.
+typical_trigger_paths:
+  - caller -> wrapper/worker -> dropped scope -> delegated tool effect
+  - principal/context tuple -> lossy key -> shared cache/connection -> cross-user state read or mutation
+  - low-integrity persisted state -> resume loader -> privileged runtime configuration -> host effect

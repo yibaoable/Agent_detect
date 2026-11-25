@@ -1,0 +1,15 @@
+.DS_Store
+.coverage
+.pytest_cache/
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Local target checkouts are independent upstream repositories.
+/targets/*
+!/targets/.gitkeep
+
+# Generated research runs contain local source paths, logs, evidence and test artifacts.
+/security-research/runs/
+/security-research/reviews/

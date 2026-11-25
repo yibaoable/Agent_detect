@@ -1,0 +1,50 @@
+{
+  "schema_version": 1,
+  "max_age_days": 30,
+  "projects": {
+    "langflow": {
+      "status": "VERIFIED",
+      "checked_at": "2026-11-19T00:00:00Z",
+      "sources": ["https://github.com/langflow-ai/langflow/security/policy", "https://github.com/langflow-ai/langflow/blob/main/SECURITY.md"],
+      "reporting_channel": {"status": "OPEN", "name": "HackerOne", "url": "https://hackerone.com/langflow"},
+      "template_status": "NO_TEMPLATE_PUBLISHED",
+      "required_sections": ["Summary", "Steps to Reproduce", "Affected Versions", "Impact", "Mitigation"],
+      "required_content": ["clear description", "reproduction steps", "Langflow version", "known or suggested mitigations"],
+      "attachments_supported": null,
+      "notes": "Official policy asks for a clear description, reproduction steps, Langflow version, and known or suggested mitigations; no report template is published. Use an inline self-contained PoC unless current HackerOne form requirements prove otherwise."
+    },
+    "dify": {
+      "status": "VERIFIED",
+      "checked_at": "2026-11-19T00:00:00Z",
+      "sources": ["https://github.com/langgenius/dify/security/policy", "https://github.com/langgenius/dify/blob/main/SECURITY.md"],
+      "reporting_channel": {"status": "OPEN", "name": "GitHub Security Advisories", "url": "https://github.com/langgenius/dify/security/advisories/new"},
+      "template_status": "NO_TEMPLATE_PUBLISHED",
+      "required_sections": ["Summary", "Steps to Reproduce", "Affected Versions", "Affected Components and Configuration", "Impact", "Suggested Mitigation"],
+      "required_content": ["description", "steps to reproduce", "affected components", "versions or configurations", "potential impact", "suggested mitigation when available"],
+      "attachments_supported": null,
+      "notes": "Official policy lists the information to include but does not publish a report template. Use an inline self-contained PoC unless current GitHub advisory form requirements prove otherwise."
+    },
+    "n8n": {
+      "status": "VERIFIED",
+      "checked_at": "2026-11-19T00:00:00Z",
+      "sources": ["https://github.com/n8n-io/n8n/security/policy", "https://github.com/n8n-io/n8n/blob/master/SECURITY.md", "https://n8n.io/report-a-vulnerability/"],
+      "reporting_channel": {"status": "OPEN", "name": "n8n Vulnerability Disclosure Program", "url": "https://n8n.io/report-a-vulnerability/"},
+      "template_status": "UNVERIFIED",
+      "required_sections": [],
+      "required_content": [],
+      "attachments_supported": null,
+      "notes": "The current SECURITY.md points to the VDP. The underlying Notion program page was not readable in this audit, so actual form fields and attachment support are unknown. Resolve via policy research before a submission can pass QA."
+    },
+    "flowise": {
+      "status": "VERIFIED",
+      "checked_at": "2026-11-19T00:00:00Z",
+      "sources": ["https://github.com/FlowiseAI/Flowise/blob/main/SECURITY.md", "https://github.com/FlowiseAI/Flowise/security/policy"],
+      "reporting_channel": {"status": "CLOSED", "name": "No new reports accepted", "url": "https://github.com/FlowiseAI/Flowise/security/policy"},
+      "template_status": "NO_TEMPLATE_PUBLISHED",
+      "required_sections": ["Summary", "Steps to Reproduce", "Affected Versions", "Impact", "PoC"],
+      "required_content": ["description", "reproduction steps", "affected components and versions", "impact"],
+      "attachments_supported": null,
+      "notes": "The repository SECURITY.md states that the project is sunset and no longer accepts new security reports; keep the report blocked from submission-ready status."
+    }
+  }
+}

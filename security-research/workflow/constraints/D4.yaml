@@ -1,0 +1,42 @@
+version: "1.0"
+id: D4
+name: approval_resume_authorization_binding
+invariant: >
+  Approval and resume authority must remain bound to the authorized execution, action, resource
+  and relevant state. Actual resumed effects must not exceed the valid approval scope.
+principles:
+  - Recover what an approval authorizes, who may approve or resume, and how state changes affect validity.
+  - Discover approval, wait, callback, checkpoint and delayed execution paths from source.
+  - Bind approval evidence to the execution, action, resource, parameters and state actually used at the sink.
+  - Treat repeated or concurrent resumes according to the product's single-use and idempotency semantics.
+hypotheses:
+  - approved_action_mismatch
+  - approved_resource_mismatch
+  - unauthorized_resume_subject
+  - checkpoint_execution_mismatch
+  - invalid_approval_reuse
+  - stale_authorization_state
+  - unsafe_concurrent_state_transition
+discovery:
+  surfaces:
+    - human approval before tool or workflow execution
+    - wait and resume state transitions
+    - checkpoint persistence and recovery
+    - asynchronous approval callbacks
+    - delayed execution and signed resume capabilities
+  comparisons:
+    - approved action versus executed action
+    - approved resource versus resolved resource
+    - original principal versus resume principal
+    - state before approval versus state at resumed effect
+    - first resume versus repeated or concurrent resume
+analysis:
+  required_trace_fields: [execution_id, approver, resume_principal, approved_action, approved_resource, state_snapshot, reconstruction_source, authorization_basis, sensitive_sink]
+validation:
+  controls: [authorized_vs_unauthorized_approval, change_action_after_approval, change_resource_after_approval, cross_execution_resume, permission_change_before_resume, repeated_resume, concurrent_resume, local_sensitive_effect_observation]
+  sink_policy: local_fake_sink_only
+  result_classes: [CONFIRMED, REJECTED, UNVERIFIED, KNOWN]
+completion:
+  require_test_artifact_and_runner_result: true
+  require_semantic_review_after_execution: true
+  report_alone_is_not_evidence: true

@@ -1,0 +1,41 @@
+id: F4
+name: Approval decision and final action consistency
+family: F4
+invariant: >-
+  Approval or denial binds the exact trusted pending action and all protected effects are blocked
+  until approval; denied or changed actions cannot reach execution.
+security_property: >-
+  The trusted approval or denial decision must bind the exact pending action set, parameters,
+  target, principal and state generation that reaches execution. No protected side effect may
+  occur before approval; denial must remove or block the associated action.
+program_model:
+  entities: [principal, pending_event, approval_snapshot, action, parameters, target, decision, state_generation, effect]
+  relations: [create_pending, serialize, present, approve, deny, restore, filter, dispatch, side_effect]
+shared_workflows: [state_context_lifecycle, approval_execution_binding]
+detection_procedure:
+  - Reconstruct the approval state machine from pending action creation through UI/event, persistence, decision and dispatch.
+  - Compare action identity, parameters, target, principal and generation in the approved snapshot with the executed request.
+  - Trace every denial and preapproval path to tool invocation, resource loading, network access or other effect.
+  - Check event authenticity, replay, resume and mutation between approval and use; design deterministic local controls.
+violation_conditions:
+  - Approval is untrusted, replayable, stale or bound to a different/broader action than the one executed.
+  - Denied actions remain in the final dispatch set or are executed by an alternate path.
+  - Client-authored actions bypass trusted pending state.
+  - An externally observable/sensitive effect occurs before the approval gate.
+false_positive_checks:
+  - Confirm approval granularity and documented automatic/read-only actions for the active mode.
+  - Verify immutable snapshot semantics, authenticated event source and replay protection.
+  - Confirm preloaded UI/resource is static, isolated and cannot receive secrets or produce effects.
+  - Ensure the post-decision executor uses the exact approved action and target.
+l2_patterns:
+  - MECH-APPROVAL-SNAPSHOT-INCOMPLETE: snapshot contains all security-relevant action fields.
+  - MECH-APPROVAL-EVENT-UNTRUSTED: decision event provenance and freshness are verified.
+  - MECH-APPROVAL-SCOPE-BROADENING: approved scope cannot expand before execution.
+  - MECH-DENIAL-OUTCOME-NOT-ENFORCED: DENY removes or blocks the action.
+  - MECH-CLIENT-AUTHORED-ACTION-DISPATCH: dispatch must derive from trusted pending state.
+  - MECH-CONSENT-TRANSACTION-BINDING: consent binds the browser/server transaction and recipient.
+  - MECH-PREAPPROVAL-SIDE-EFFECT: all protected effects are dominated by approval.
+typical_trigger_paths:
+  - pending action -> incomplete/stale approval snapshot -> resumed dispatcher -> different action
+  - client event or DENY outcome -> weak filtering -> final tool dispatch
+  - pending tool call -> resource/UI initialization -> outbound effect -> later approval prompt
