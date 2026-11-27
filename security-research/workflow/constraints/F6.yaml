@@ -1,41 +1,43 @@
 id: F6
-name: Executable configuration and artifact integrity
+name: Executable artifact integrity outside authority and approval decisions
 family: F6
 invariant: >-
-  Security-sensitive configuration, control input and executable artifacts preserve trusted
-  provenance and integrity from admission through validation to privileged use.
+  Executable code and operational artifacts preserve trusted provenance and integrity from
+  admission through validation to execution. If configuration or control input changes an
+  authorization decision, final protected target or approval transaction, evaluate it under F1 or F4.
 security_property: >-
-  Security-sensitive configuration, queued control input and executable artifacts must retain
-  trusted provenance and integrity from admission through validation and use; lower-trust writers
-  cannot alter policy, process arguments, paths or control messages that later drive privileged effects.
+  Lower-trust writers cannot replace or redirect executable artifacts, runtime modules, plugins or
+  operational payloads after validation. The bytes, identity and path that are executed must be the
+  ones admitted and verified. F6 covers this artifact-integrity obligation when it is independent
+  of authority-policy mutation and approval-state integrity.
+consolidated_into:
+  - target: F1
+    scope: Security policy/configuration mutation, authority-bearing argv, authorization integrity gates and protected-resource namespace resolution.
+  - target: F4
+    scope: Approval/control-channel integrity and artifacts/configuration that alter the exact approved action or its dispatch.
 program_model:
-  entities: [writer_principal, config, artifact, integrity_gate, checked_bytes, executed_bytes, argv, control_message, path, process, sink]
-  relations: [write, validate, hash_or_sign, serialize, load, argument_construction, path_resolution, execute]
-shared_workflows: [configuration_serialization_provenance, state_context_lifecycle]
+  entities: [writer_principal, executable_artifact, build_output, integrity_gate, checked_bytes, executed_bytes, load_path, process, sink]
+  relations: [write, build, hash_or_sign, validate, load, path_resolution, execute]
+shared_workflows: [configuration_serialization_provenance]
 detection_procedure:
-  - Trace each security-sensitive config/artifact from writers and storage through integrity checks to its final consumer.
-  - Compare checked bytes/identity with executed bytes and determine whether integrity checks are mandatory and current.
-  - Track values into argv, environment, paths, queued control channels and dynamic settings mutation.
-  - Verify writer trust, namespace/canonical path and process/network/filesystem effect with local fakes.
+  - Trace executable artifacts, plugins, generated code and operational payloads from their writer or build source to the actual loader and execution sink.
+  - Compare verified identity, path and bytes with the artifact loaded or executed, including replacement races and symlink/path resolution.
+  - Check whether artifact integrity validation is mandatory and tied to the current artifact generation.
+  - Use local substitute artifacts and isolated execution to determine whether a lower-trust writer can alter executed behavior.
 violation_conditions:
-  - Integrity gate is optional, checks different bytes/identity, or can be bypassed before execution.
-  - Lower-trust input controls security policy, dangerous argv, executable path or privileged runtime settings.
-  - A control-channel message is trusted without authenticating its producer and binding it to the task.
-  - Resource identifier escapes its intended namespace or root after normalization.
+  - An executable artifact can be replaced, redirected or mutated after validation and the changed bytes are loaded or executed.
+  - The integrity gate is optional, stale or checks a different artifact identity than the one consumed.
+  - A lower-trust writer can place executable content in a privileged load path without an effective provenance check.
 false_positive_checks:
-  - Confirm the writer is an authenticated administrator or an intended trusted control plane.
-  - Check allowlists, immutable storage, signatures, atomic replacement and mandatory verification.
-  - Verify downstream argument parsing and filesystem sandbox still constrain the effect.
-  - Confirm config mutation does not weaken an actual security decision or privileged sink.
+  - Confirm build outputs and plugin sources come from an authenticated, intended publisher or administrator.
+  - Check immutable storage, atomic replacement, signatures and mandatory current-generation validation.
+  - Verify filesystem permissions, loader search order and sandbox boundaries constrain the execution path.
+  - If the artifact changes authorization policy or an approval-bound action, use F1 or F4 for that decision-specific proof obligation.
 l2_patterns:
-  - MECH-AGENT-WRITABLE-SECURITY-CONFIG: untrusted agent writes must not alter security controls.
-  - MECH-SECURITY-POLICY-CONFIG-MUTATION: runtime updates require explicit authorized fields/actions.
-  - MECH-OPTIONAL-INTEGRITY-GATE: security-critical integrity validation must be mandatory.
-  - MECH-INTEGRITY-CHECK-INPUT-MISMATCH: validated identity/content must equal executed identity/content.
-  - MECH-UNTRUSTED-CONFIG-RUNTIME-ARGV: config-to-argv flow must preserve safe argument boundaries.
-  - MECH-TRUSTED-CONTROL-CHANNEL-INPUT: control messages require trusted task-bound provenance.
-  - MECH-RESOURCE-ID-NAMESPACE-ESCAPE: resolved resource must remain within its authorized namespace.
+  - MECH-EXECUTABLE-ARTIFACT-PROVENANCE: executable code and plugins come from an authenticated intended source.
+  - MECH-CHECKED-EXECUTED-ARTIFACT-MISMATCH: verified artifact identity and bytes equal those actually loaded or executed.
+  - MECH-OPTIONAL-ARTIFACT-INTEGRITY-GATE: integrity validation is mandatory for executable artifacts.
+  - MECH-EXECUTABLE-LOAD-PATH-ESCAPE: resolved executable paths remain within the trusted load namespace.
 typical_trigger_paths:
-  - low-trust write -> security config reload -> policy weakening -> next execution
-  - config/artifact -> optional or mismatched integrity check -> argv/process/network sink
-  - control message or resource ID -> trust/namespace confusion -> privileged action
+  - low-trust artifact writer -> replacement after validation -> runtime loads altered executable bytes
+  - generated/build artifact -> unsafe path resolution -> privileged loader or process executes attacker-controlled content

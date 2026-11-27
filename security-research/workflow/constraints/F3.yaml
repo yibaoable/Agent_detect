@@ -1,39 +1,44 @@
 id: F3
-name: Credential and identity assertion propagation
+name: Non-authority secret confidentiality across boundaries
 family: F3
 invariant: >-
-  Credentials and identity assertions retain verified issuer, principal, audience, recipient,
-  purpose, lifetime and scope at every boundary and reach only authorized destinations.
+  Secrets that do not act as authorization credentials must reach only explicitly trusted
+  destinations and processes, and must not leak through redirects, logs, serialization or inherited
+  environments. Credentials or identity assertions that supply authority are covered by F1; an
+  assertion that authorizes an approval decision is covered by F4.
 security_property: >-
-  A credential or identity assertion must retain its verified issuer, principal, audience,
-  recipient, purpose, lifetime and delegation scope across each transport/process boundary;
-  secrets must only reach an authorized destination.
+  Non-authority secrets retain confidentiality across transport, process and persistence boundaries.
+  Their final recipient, redirect behavior and child-process inheritance must match the product's
+  explicit trust contract. When a bearer credential, principal assertion, audience or scope affects
+  access to a sensitive effect, use F1; when it authenticates an approver or decision event, use F4.
+consolidated_into:
+  - target: F1
+    scope: Reproducible secret exposure across transport, process, logging or persistence boundaries, plus issuer/principal/audience/purpose/lifetime/scope binding when credentials grant authority over a sensitive effect.
+  - target: F4
+    scope: Approver identity and credential provenance for approval/denial events.
 program_model:
-  entities: [credential, assertion, issuer, principal, audience, recipient, purpose, origin, redirect, child_process, sink]
-  relations: [issue, sign, transform, forward, redirect, inherit_environment, verify, consume]
-shared_workflows: [authority_credential_provenance, configuration_serialization_provenance]
+  entities: [secret, credential, origin, redirect, child_process, log, storage, trusted_recipient]
+  relations: [issue, transform, forward, redirect, inherit_environment, log, persist, redact]
+shared_workflows: [configuration_serialization_provenance]
 detection_procedure:
-  - Start from credential/assertion creation and track every copy, transform, header, redirect and child-process environment.
-  - Compare signed/verified claims with the actual final recipient, origin, action, purpose and current principal.
-  - Inspect redirect behavior, credential stripping, environment inheritance and server-principal dereference.
-  - Use local fake endpoints/processes to compare allowed and cross-origin or wrong-audience delivery.
+  - Start from non-authority secrets and track copies through headers, redirects, logs, serialization and child-process environments.
+  - Compare each actual recipient and process with the configured trust boundary and data-minimization contract.
+  - Check whether secret values are redacted in diagnostics and persistence, and whether redirects strip them when origin changes.
+  - Use local fake endpoints or child processes to observe secret exposure without contacting external services.
 violation_conditions:
-  - Secret/assertion reaches a caller-controlled or cross-origin recipient without explicit authorization.
-  - Audience, issuer, purpose, expiry, recipient or configuration generation is absent, stale or not verified at consumption.
-  - Redirect or child process preserves credentials beyond the original trust boundary.
-  - A client-controlled identity source is treated as an authenticated principal.
+  - A non-authority secret reaches a caller-controlled, cross-origin or otherwise unauthorized recipient.
+  - A redirect or child process carries a secret beyond the original trust boundary without explicit need and authorization.
+  - Secret material is exposed in logs, exported state or serialized data readable by a lower-trust party.
 false_positive_checks:
-  - Confirm the destination is an explicitly configured trusted recipient and the credential is intended for it.
-  - Verify independent downstream audience/scope validation and short-lived, non-replayable assertions.
-  - Distinguish public identity identifiers from bearer credentials and sensitive claims.
-  - Confirm environment values are not secret-bearing or are intentionally inherited by a trusted child.
+  - Confirm the destination is explicitly configured and trusted for the secret's stated purpose.
+  - Distinguish public identifiers and non-sensitive claims from secret material.
+  - Confirm child-process variables are necessary, minimized and restricted to a trusted process.
+  - If possession of the value grants access or changes a security decision, classify and evaluate it under F1 or F4 rather than treating it as a confidentiality-only case.
 l2_patterns:
-  - MECH-CREDENTIAL-DESTINATION-BINDING: credentials must be bound to approved origin/destination.
-  - MECH-AUDIENCE-TARGET-CONFUSION: verified audience must equal the actual consumer.
-  - MECH-IDENTITY-CLAIM-BINDING: identity claims bind issuer, recipient, purpose and lifetime.
-  - MECH-AUTH-SOURCE-PRINCIPAL: authoritative principal comes from trusted authentication state.
-  - MECH-PROCESS-ENV-CREDENTIAL-INHERITANCE: child processes inherit only intended credentials.
+  - MECH-SECRET-CROSS-ORIGIN-EXPOSURE: redirects and destination changes must not disclose non-authority secrets.
+  - MECH-PROCESS-ENV-SECRET-LEAKAGE: child processes inherit only explicitly required non-authority secrets.
+  - MECH-SECRET-SERIALIZATION-BOUNDARY-GAP: persisted or exported data must protect or redact secrets at lower-trust boundaries.
 typical_trigger_paths:
-  - credential source -> configurable URL/redirect -> outbound request with secret
-  - signed identity -> wrong gateway/server or replay -> downstream accepts assertion
-  - parent environment -> untrusted/less-trusted child process -> credential-consuming sink
+  - non-authority secret -> configurable destination or redirect -> untrusted endpoint observes secret
+  - parent environment -> less-trusted child process -> secret leakage to output, logs or external destination
+  - serialized state -> lower-trust reader -> secret disclosure

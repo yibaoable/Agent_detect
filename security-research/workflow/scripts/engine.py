@@ -9,7 +9,7 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     __package__ = "scripts"
 from .workflow_utils import (write_json as save, render_prompt, current_target_identity,
-    target_snapshot, parse_message)
+    target_snapshot, parse_message, offline_codex_args)
 from .state_recovery import (load_state, recover_pending_without_discovery,
     round_directory, upgrade_state, set_stage_status,
     migrate_state as _migrate_state, recover_state as _recover_state)
@@ -23,10 +23,11 @@ from .scheduler_policy import (
     refresh_run_status, select_next_exploration,
     refund_unproductive_round, semantic_key, update_round_progress)
 from .run_reporting import (confirmed_report_path, refresh_confirmed_report_index, render_confirmed_report, statistics,
-    unique_confirmed_finding_count, write_run_summaries)
+    unique_confirmed_finding_count, write_run_summaries, export_dataset_candidate)
 from .test_runner import (aggregate_effect, effect_marker, effects_valid_for_result,
     environment_snapshot, parse_toctou_observation, result_evidence_valid,
     run_submission_poc, run_tests as _execute_tests)
+from . import dataset_engine
 from .submission_qa import (checkpoint_status, validate_e2e_result,
     validate_policy, validate_qa_decision, validate_submission_package)
 
@@ -218,7 +219,8 @@ def init_run(a):
     blind_mode = bool(getattr(a, "blind", False))
     if blind_mode and (not getattr(a, "model", None) or a.max_rounds is None or a.max_codex_calls is None):
         raise SystemExit("Blind runs require an explicit --model, --max-rounds and --max-codex-calls")
-    if not (root / ".git").exists():
+    dataset_mode = bool(getattr(a, "dataset_mode", False))
+    if not root.is_dir() or (not (root / ".git").exists() and not dataset_mode):
         raise SystemExit(f"Not a local Git repository: {root}")
     constraints = list(dict.fromkeys(x.strip().upper() for raw in a.constraint
                                     for x in raw.split(",") if x.strip()))
@@ -237,8 +239,8 @@ def init_run(a):
     (run / "config" / "projects.yaml").write_text((BASE / "config" / "projects.yaml").read_text())
     (run / "config" / "submission-policies.json").write_text(
         (BASE / "config" / "submission-policies.json").read_text())
-    commit = subprocess.run(["git", "rev-parse", "HEAD"], cwd=root, text=True,
-                            stdout=subprocess.PIPE, check=True).stdout.strip()
+    target_identity = current_target_identity({"target": str(root)})
+    commit = target_identity["target_commit"]
     history = []
     historical_fingerprints = []
     if not blind_mode:
@@ -276,11 +278,12 @@ def init_run(a):
     state = {
         "schema_version": 1, "run_id": run.name, "created_at": stamp(), "updated_at": stamp(),
         "run_status": "CONTINUE", "project": a.project, "target": str(root),
-        "target_commit": commit, "target_initial_snapshot": target_snapshot(root),
+        "target_commit": commit, "target_initial_snapshot": target_identity["target_snapshot"],
         "constraints": constraints, "question": a.question, "blind_mode": blind_mode,
         "model": getattr(a, "model", None),
         "constraint_snapshot": constraint_snapshot,
-        "project_test_profile": PROJECTS[a.project]["test"],
+        "project_test_profile": (getattr(a, "project_test_profile", None)
+            or PROJECTS.get(a.project, {}).get("test", {})),
         "prior_notes": str(Path(a.prior_notes).resolve()) if a.prior_notes else None,
         "budget": {"max_rounds": max_rounds, "rounds_started": 0, "codex_calls": 0, "max_codex_calls": max_calls},
         "current_round": None, "current_stage": None,
@@ -298,6 +301,63 @@ def read_constraints(state):
     snapshots = state.get("constraint_snapshot", {})
     return "\n".join(snapshots[c] if c in snapshots else CONSTRAINTS[c].read_text() for c in selected)
 
+def write_codex_trajectory(stream_path, phase, *, prompt_path=None):
+    """Render the observable Codex event stream as a readable execution trace.
+
+    The raw JSONL remains the lossless record. This view includes visible messages,
+    tool/command attempts, exit states, and returned output; it does not attempt to
+    capture private model reasoning, which the CLI does not expose as an artifact.
+    """
+    stream_path = Path(stream_path)
+    trajectory_path = stream_path.with_suffix(".trajectory.md")
+    rows = [f"# Codex execution trajectory: {phase}", "",
+            f"Raw event stream: `{stream_path.name}`"]
+    if prompt_path:
+        rows.extend([f"Input prompt: `{os.path.relpath(prompt_path, stream_path.parent)}`"])
+    rows.append("")
+    try:
+        events = [json.loads(line) for line in stream_path.read_text(encoding="utf-8").splitlines()
+                  if line.strip()]
+    except (OSError, json.JSONDecodeError) as exc:
+        rows.extend([f"Trajectory parse error: `{exc}`", ""])
+        trajectory_path.write_text("\n".join(rows), encoding="utf-8")
+        return trajectory_path
+    for event_record in events:
+        event_type = event_record.get("type", "event")
+        item = event_record.get("item") or {}
+        item_type = item.get("type")
+        if event_type.startswith("item."):
+            # Private reasoning events are deliberately excluded. Visible tool
+            # inputs/outputs and final user-facing messages are retained below.
+            if item_type in {"reasoning", "reasoning_summary"}:
+                continue
+            rows.append(f"## {event_type}: {item_type or 'item'} ({item.get('id', '-')})")
+            command = item.get("command")
+            if command:
+                rows.extend(["", "Command:", "```sh", str(command), "```"])
+            name = item.get("name") or item.get("tool_name")
+            if name:
+                rows.extend(["", f"Tool: `{name}`"])
+            arguments = item.get("arguments") or item.get("input")
+            if arguments:
+                rows.extend(["", "Input:", "```json",
+                             json.dumps(arguments, ensure_ascii=False, indent=2), "```"])
+            status = item.get("status")
+            if status or "exit_code" in item:
+                rows.extend(["", f"Status: `{status or 'completed'}`",
+                             f"Exit code: `{item.get('exit_code', 'n/a')}`"])
+            output = item.get("aggregated_output") or item.get("text") or item.get("output")
+            if output:
+                rows.extend(["", "Output:", "```text", str(output).rstrip(), "```"])
+            rows.append("")
+        elif event_type in {"turn.started", "turn.completed", "turn.failed", "error"}:
+            detail = event_record.get("error") or event_record.get("message")
+            rows.append(f"- {event_type}" + (f": {detail}" if detail else ""))
+    rows.extend(["", "Note: This trace records observable execution events, not private chain-of-thought.", ""])
+    trajectory_path.write_text("\n".join(rows), encoding="utf-8")
+    return trajectory_path
+
+
 def call_codex(run, state, phase, prompt):
     if state["budget"]["codex_calls"] >= state["budget"]["max_codex_calls"]:
         raise RuntimeError("Codex call budget exhausted")
@@ -306,16 +366,28 @@ def call_codex(run, state, phase, prompt):
     out = run / "evidence" / namespace / f"{phase}-{token}.json"
     stdout = run / "logs" / namespace / f"{phase}-{token}.jsonl"
     stderr = run / "logs" / namespace / f"{phase}-{token}.stderr"
+    prompt_path = run / "prompts" / namespace / f"{phase}-{token}.txt"
     out.parent.mkdir(parents=True, exist_ok=True)
     stdout.parent.mkdir(parents=True, exist_ok=True)
+    prompt_path.parent.mkdir(parents=True, exist_ok=True)
     # Blind experiments may point Codex at a staged target-only workspace. Keep the
     # normal shared workspace as the default for existing research runs.
     codex_workspace = Path(os.environ.get("AGENT_HUNT_CODEX_WORKSPACE", WORKSPACE)).resolve()
     if not codex_workspace.is_dir():
         raise RuntimeError(f"AGENT_HUNT_CODEX_WORKSPACE is not a directory: {codex_workspace}")
-    cmd = CODEX + ["exec", "--json", "--skip-git-repo-check", "-C", str(codex_workspace), "-s", "read-only", "-o", str(out)]
+    cmd = CODEX + ["exec", "--json", "--skip-git-repo-check", "-C", str(codex_workspace),
+        "-s", "read-only", *offline_codex_args(), "-o", str(out)]
     if state.get("model"):
         cmd.extend(["--model", state["model"]])
+    network_policy = (
+        "NETWORK POLICY: This is an offline source-only investigation. Do not access external "
+        "networks, use web search/browser/MCP tools, or run commands that access the Internet. "
+        "Do not fetch dependencies or remote source. Inspect only the supplied local workspace "
+        "and the provided local container image. If an operation would need network access, stop "
+        "and report that limitation.\n\n"
+    )
+    prompt = network_policy + prompt
+    prompt_path.write_text(prompt, encoding="utf-8")
     cmd.append(prompt)
     state["current_stage"] = phase
     state["run_status"] = "CONTINUE"
@@ -323,10 +395,15 @@ def call_codex(run, state, phase, prompt):
     set_stage_status(state, phase, "RUNNING", output=str(out.relative_to(run)))
     started = time.monotonic()
     persist(run, state, "codex_started", phase=phase, argv=cmd[:-1], prompt_chars=len(prompt),
-        codex_workspace=str(codex_workspace))
+        prompt_path=str(prompt_path.relative_to(run)), output_path=str(out.relative_to(run)),
+        event_stream=str(stdout.relative_to(run)), stderr_path=str(stderr.relative_to(run)),
+        constraint=state.get("current_constraint"), round=state.get("current_round"),
+        codex_workspace=str(codex_workspace),
+        network_policy="MCP/browser/search/plugins disabled; model shell is read-only and outbound network denied")
     try:
         with stdout.open("w") as so, stderr.open("w") as se:
-            p = subprocess.run(cmd, cwd=codex_workspace, stdout=so, stderr=se, text=True, timeout=1800)
+            timeout = int((state.get("dataset_mode") or {}).get("codex_timeout_seconds", 1800))
+            p = subprocess.run(cmd, cwd=codex_workspace, stdout=so, stderr=se, text=True, timeout=timeout)
     except (OSError, subprocess.SubprocessError) as exc:
         set_stage_status(state, phase, "FAILED", failure_category="MODEL_CALL", error=str(exc))
         state["current_stage"] = None
@@ -334,6 +411,8 @@ def call_codex(run, state, phase, prompt):
             elapsed_seconds=round(time.monotonic() - started, 3), token_usage=codex_usage(stdout))
         raise CodexCallError(f"Codex could not complete {phase}: {exc}; see {stderr}",
             output_path=out, stderr_path=stderr, artifact_created=out.is_file() and out.stat().st_size > 0) from exc
+    finally:
+        write_codex_trajectory(stdout, phase, prompt_path=prompt_path)
     event(run, "codex_finished", phase=phase, exit_code=p.returncode,
         elapsed_seconds=round(time.monotonic() - started, 3), token_usage=codex_usage(stdout))
     if p.returncode:
@@ -364,11 +443,22 @@ def ensure_project_baseline(run, state):
     shared = run / "shared"
     (shared / "graphs").mkdir(parents=True, exist_ok=True)
     if not (shared / "source-index.json").is_file():
-        tracked = subprocess.run(["git", "ls-files", "-z"], cwd=state["target"],
-                                 stdout=subprocess.PIPE, check=True).stdout
+        target_root = Path(state["target"]).resolve()
+        git_root = subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=target_root,
+                                  text=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        tracked_result = (subprocess.run(["git", "ls-files", "-z"], cwd=target_root,
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                          if git_root.returncode == 0 and
+                          Path(git_root.stdout.strip()).resolve() == target_root else None)
+        if tracked_result and tracked_result.returncode == 0:
+            tracked_files = [os.fsdecode(x) for x in tracked_result.stdout.split(b"\0") if x]
+        else:
+            tracked_files = [path.relative_to(target_root).as_posix()
+                for path in target_root.rglob("*")
+                if path.is_file() and ".git" not in path.relative_to(target_root).parts]
         save(shared / "source-index.json", {"target_commit": state["target_commit"],
              "target_snapshot": state["target_initial_snapshot"],
-             "files": [os.fsdecode(x) for x in tracked.split(b"\0") if x]})
+             "files": tracked_files})
     environment = environment_snapshot(state, PROJECTS, target_snapshot)
     previous_environment_id = state.get("environment_id")
     environment_path = shared / "environment.json"
@@ -384,7 +474,8 @@ def ensure_project_baseline(run, state):
                 previous_environment_id=previous_environment_id,
                 environment_id=environment["environment_id"])
     blind_shared = None
-    if state.get("blind_mode") and os.environ.get("AGENT_HUNT_CODEX_WORKSPACE"):
+    if (state.get("blind_mode") and not state.get("dataset_mode")
+            and os.environ.get("AGENT_HUNT_CODEX_WORKSPACE")):
         blind_shared = (Path(os.environ["AGENT_HUNT_CODEX_WORKSPACE"]).resolve()
                         / ".agent-hunt-shared" / run.name)
         blind_shared.mkdir(parents=True, exist_ok=True)
@@ -478,9 +569,24 @@ def record_discovery(run, state, discovery, number):
             "question": graph["question"], "path": str(path.relative_to(run)),
             "constraint": state["current_constraint"]}
 
-def validate_discovery(data, target, allowed_constraints=None, require_tests=True):
+def validate_discovery(data, target, allowed_constraints=None, require_tests=True,
+                       allow_no_candidate=False, allow_missing_validation_intent=False):
     return _validate_discovery(data, target, allowed_constraints, require_tests,
-                               configured_constraints=CONSTRAINTS)
+                               configured_constraints=CONSTRAINTS,
+                               allow_no_candidate=allow_no_candidate,
+                               allow_missing_validation_intent=allow_missing_validation_intent)
+
+
+def is_dataset_no_candidate(state, discovery):
+    if not state.get("dataset_mode") or not isinstance(discovery, dict):
+        return False
+    section = discovery.get("discovery")
+    analysis = discovery.get("analysis")
+    has_candidate_reference = (isinstance(analysis, dict)
+                               and bool(analysis.get("candidate_id")))
+    return (isinstance(section, dict)
+            and section.get("candidates") == []
+            and not has_candidate_reference)
 
 def run_tests(run, state, artifacts, round_no, attempt_no, *, local_network_only=False):
     """Execute an immutable attempt snapshot while retaining one editable source."""
@@ -1027,7 +1133,7 @@ def fingerprint(project, constraint, candidate):
         ("entrypoint_family", "transition", "suspected_failure"))
     return hashlib.sha256(f"{project}|{constraint}|{key.lower()}".encode()).hexdigest()[:16]
 
-def round_prompt(state, exploration):
+def round_prompt(state, exploration, *, dataset_path_probe=False):
     work = constraint_state(state)
     verification = next((x for x in work.get("finding_queue", [])
                          if x.get("id") == exploration.get("candidate_id")), None)
@@ -1050,13 +1156,46 @@ def round_prompt(state, exploration):
         NOTES=notes or "(none)")
     if not property_family:
         prompt = prompt.replace("\n\nCached project understanding", "\nCached project understanding")
+    if dataset_path_probe and state.get("dataset_mode"):
+        prompt += ("\n\nDataset path handling: always include discovery.candidates as an array in the output. "
+            "If this explored path yields no candidate, do not invent one. "
+            "Return discovery.candidates as an empty array and add discovery.no_candidate_reason with a "
+            "brief source-grounded explanation. In that case omit candidate-specific analysis and "
+            "validation_intent. This records only that this path had no candidate; the orchestrator "
+            "will move to another path. If a candidate exists, return the normal candidate and source "
+            "analysis, but omit validation_intent; the separate test-generation stage will derive its "
+            "positive and negative controls from the source analysis. Whenever analysis.candidate_id "
+            "is present, discovery.candidates must include a complete candidate object with that exact "
+            "candidate_id. Do not mix the no-candidate and candidate result shapes.")
     return prompt
 
 def test_generation_prompt(state, discovery):
     """Generate tests from validated source analysis without changing its contract."""
-    suffix = ".test.ts" if state["project"] in {"n8n", "flowise", "openclaw"} else ".py"
+    suffix = state.get("dataset_mode", {}).get("test_suffix") or (
+        ".test.ts" if state["project"] in {"n8n", "flowise", "openclaw"} else ".py")
+    test_target = ("/workspace/source" if state.get("dataset_mode", {}).get("execution_mode") == "image"
+                   else state["target"])
+    if state.get("dataset_mode"):
+        return ("Generate a local regression test or PoC for the source-grounded candidate below. "
+            "Reproduce the specific defect through the narrowest deterministic path; assert the "
+            "incorrect behavior before emitting exactly one `AGENT_DETECT_POC_TRIGGERED` marker. "
+            "Emit the marker only after an assertion or observation proves the claimed behavior. "
+            "Also print exactly one `AGENT_HUNT:TEST_COUNT=<positive integer>` after successful "
+            "execution. Do not require authorization positive/negative controls or E2E service "
+            "validation. Keep tests outside the target tree, do not modify target files, and use "
+            "local fakes only; do not access external networks. If the candidate cannot be "
+            "triggered with a deterministic local test, return needs_analysis with the missing "
+            "precondition or evidence.\n\nProject: " + state["project"] +
+            "; constraint: " + state["current_constraint"] + "; target: " + test_target +
+            "; runner: " + json.dumps(state.get("project_test_profile", {}), ensure_ascii=False) +
+            "; test suffix: " + suffix + "; round: " +
+            f"{int(state['current_round']):02d}" +
+            "\nAnalysis package:\n" + json.dumps(discovery, ensure_ascii=False) +
+            "\n\nReturn JSON only: {\"needs_analysis\":false,\"test_artifacts\":[{\"path\":\"tests/" +
+            state["current_constraint"] + "/round-" + f"{int(state['current_round']):02d}" +
+            "/test_candidate" + suffix + "\",\"purpose\":\"...\",\"content\":\"complete test source\"}]}.")
     return render_prompt("test-generation", PROJECT=state["project"],
-        CONSTRAINT=state["current_constraint"], TARGET=state["target"],
+        CONSTRAINT=state["current_constraint"], TARGET=test_target,
         RUNNER_PROFILE=json.dumps(state.get("project_test_profile", {}), ensure_ascii=False),
         ANALYSIS=json.dumps(discovery, ensure_ascii=False),
         ROUND_PADDED=f"{int(state['current_round']):02d}", TEST_SUFFIX=suffix)
@@ -1112,13 +1251,88 @@ def run_global_rediscovery(run, state, constraint):
     persist(run, state, "global_rediscovery_finished", constraint=constraint, **delta)
     return {"rediscovery_constraint": constraint}
 
+def normalize_dataset_review_coverage(review):
+    """Keep coverage metadata from blocking dataset findings on formatting alone."""
+    if not isinstance(review, dict):
+        return review, []
+    normalized = copy.deepcopy(review)
+    updates = normalized.get("coverage_updates", [])
+    changes = []
+    if updates is None:
+        updates = []
+        changes.append({"item": None, "reason": "missing coverage updates defaulted to empty"})
+    elif not isinstance(updates, list):
+        updates = [{"boundary": "unstructured coverage update", "status": "PARTIAL",
+                    "evidence": str(updates)}]
+        changes.append({"item": None, "reason": "non-list coverage updates wrapped as PARTIAL"})
+
+    allowed = {"COVERED", "RULED_OUT", "NOT_APPLICABLE", "PARTIAL"}
+    result = []
+    for index, value in enumerate(updates, 1):
+        if isinstance(value, dict):
+            item = dict(value)
+            raw_status = item.get("status")
+            status = str(raw_status or "").strip().upper()
+            if status not in allowed:
+                item["status"] = "PARTIAL"
+                detail = f"Original free-form coverage status: {raw_status}" if raw_status else "Coverage status was missing."
+                prior_evidence = item.get("evidence")
+                item["evidence"] = (f"{prior_evidence}; {detail}" if prior_evidence else detail)
+                changes.append({"item": index, "reason": "invalid or missing status normalized to PARTIAL"})
+            else:
+                item["status"] = status
+            if not item.get("boundary"):
+                item["boundary"] = (item.get("description") or item.get("claim")
+                                    or f"Unspecified coverage update {index}")
+                changes.append({"item": index, "reason": "missing boundary supplied from description or default"})
+            result.append(item)
+        elif isinstance(value, str):
+            result.append({"boundary": value.strip()[:200] or f"Coverage update {index}",
+                           "status": "PARTIAL", "evidence": value})
+            changes.append({"item": index, "reason": "free-form update wrapped as PARTIAL"})
+        else:
+            result.append({"boundary": f"Unstructured coverage update {index}",
+                           "status": "PARTIAL", "evidence": repr(value)})
+            changes.append({"item": index, "reason": "unstructured update wrapped as PARTIAL"})
+    normalized["coverage_updates"] = result
+    return normalized, changes
+
+
 def review_round(run, state, discovery, dynamic):
-    prompt = render_prompt("semantic-review",
-        CONSTRAINT_YAML=read_constraints(state),
-        ANALYSIS=json.dumps(discovery, ensure_ascii=False),
-        DYNAMIC_RESULT=json.dumps(dynamic, ensure_ascii=False), TARGET=state["target"])
+    if state.get("dataset_mode"):
+        prompt = ("Review this dataset candidate using the pinned source, test source and actual "
+            "runner output. A defect may be a security vulnerability or an ordinary functional "
+            "bug. Return CONFIRMED only when source evidence supports a violated product contract "
+            "and the executed local PoC produced exactly one AGENT_DETECT_POC_TRIGGERED marker "
+            "after observing the defect. Confirmation does not require security impact, paired "
+            "authorization controls, or E2E service validation. Set defect_status=DEFECT and set "
+            "security_status to VULNERABILITY or NON_SECURITY as appropriate. If the PoC did not "
+            "trigger, return UNVERIFIED or REJECTED according to the evidence; missing/invalid "
+            "dynamic evidence cannot be CONFIRMED. Cite target source only with relative paths and "
+            "numeric lines. Keep one expansion question in next_explorations. Return JSON only with "
+            "candidate_id, classification (CONFIRMED, REJECTED, UNVERIFIED, KNOWN), defect_status "
+            "(DEFECT, NO_DEFECT, UNVERIFIED), security_status (VULNERABILITY, NON_SECURITY, "
+            "UNVERIFIED, KNOWN), effect_observed, positive_control_passed, negative_control_passed, "
+            "positive_effect_observed, negative_effect_observed, negative_effect_blocked, "
+            "authorization_semantics, alternative_explanations, evidence, dynamic_basis, confidence, "
+            "coverage_updates, next_explorations, completion_blockers, impact. Control and security "
+            "effect fields remain booleans for compatibility and may be false/not applicable for a "
+            "non-security defect.\n\nConstraint specification:\n" + read_constraints(state) +
+            "\nCandidate analysis and test:\n" + json.dumps(discovery, ensure_ascii=False) +
+            "\nActual runner result:\n" + json.dumps(dynamic, ensure_ascii=False) +
+            "\nTarget: " + state["target"])
+    else:
+        prompt = render_prompt("semantic-review",
+            CONSTRAINT_YAML=read_constraints(state),
+            ANALYSIS=json.dumps(discovery, ensure_ascii=False),
+            DYNAMIC_RESULT=json.dumps(dynamic, ensure_ascii=False), TARGET=state["target"])
+    dataset_mode = bool(state.get("dataset_mode"))
     review = call_codex(run, state, "semantic-review", prompt)
-    errors = validate_review(review, Path(state["target"]))
+    if dataset_mode:
+        review, changes = normalize_dataset_review_coverage(review)
+        if changes:
+            event(run, "dataset_review_coverage_normalized", changes=changes)
+    errors = validate_review(review, Path(state["target"]), dataset_mode=dataset_mode)
     if errors:
         repair_prompt = (prompt + "\n\nThe previous JSON failed review-contract validation. Correct its shape and evidence only; "
             "do not change conclusions unless the recorded dynamic result requires it. "
@@ -1126,7 +1340,12 @@ def review_round(run, state, discovery, dynamic):
             "the target repository root (for example `src/foo.ts`); never prefix the target directory "
             "or workspace path. Errors: " + json.dumps(errors))
         review = call_codex(run, state, "semantic-review-repair", repair_prompt)
-        errors = validate_review(review, Path(state["target"]))
+        if dataset_mode:
+            review, changes = normalize_dataset_review_coverage(review)
+            if changes:
+                event(run, "dataset_review_coverage_normalized", changes=changes,
+                      source="semantic-review-repair")
+        errors = validate_review(review, Path(state["target"]), dataset_mode=dataset_mode)
     if errors:
         save(round_directory(run, state, state["current_round"]) /
              "semantic-review-contract-errors.json", {"errors": errors})
@@ -1150,7 +1369,9 @@ def repair_failed_tests(run, state, discovery, dynamic):
             "control_observations", "control_effects", "effect_marker_counts", "runner_error",
             "toctou_observation", "toctou_contract_error", "stdout", "stderr")})
         details[-1]["executed_source"] = (run / result["test_file"]).read_text(errors="replace")
-    prompt = render_prompt("dynamic-attempt-diagnosis", TARGET=state["target"],
+    test_target = ("/workspace/source" if state.get("dataset_mode", {}).get("execution_mode") == "image"
+                   else state["target"])
+    prompt = render_prompt("dynamic-attempt-diagnosis", TARGET=test_target,
         RUN_DIR=run, CONSTRAINT=state["current_constraint"],
         ANALYSIS=json.dumps(discovery.get("analysis"), ensure_ascii=False),
         VALIDATION_INTENT=json.dumps(discovery.get("validation_intent"), ensure_ascii=False),
@@ -1181,7 +1402,18 @@ def repair_failed_tests(run, state, discovery, dynamic):
             json.dumps(gap, ensure_ascii=False))
         revised = attach_baseline(state, call_codex(run, state, "source-analysis-revision", revision_prompt))
         errors = validate_discovery(revised, Path(state["target"]),
-                                    [state["current_constraint"]], require_tests=False)
+                                    [state["current_constraint"]], require_tests=False,
+                                    allow_no_candidate=bool(state.get("dataset_mode")),
+                                    allow_missing_validation_intent=bool(state.get("dataset_mode")))
+        if errors and state.get("dataset_mode"):
+            repaired_revision = call_codex(run, state, "source-analysis-revision-repair",
+                revision_prompt + "\nReturn the complete source-analysis object. Correct only these "
+                "contract errors, keep discovery.candidates as an array, and recheck every cited claim: "
+                + json.dumps(errors, ensure_ascii=False))
+            revised = attach_baseline(state, repaired_revision)
+            errors = validate_discovery(revised, Path(state["target"]),
+                [state["current_constraint"]], require_tests=False,
+                allow_no_candidate=True, allow_missing_validation_intent=True)
         if errors:
             save(rdir / "analysis-revision-errors.json", {"errors": errors})
             event(run, "source_analysis_revision_invalid", round=dynamic["round"], errors=errors)
@@ -1258,7 +1490,7 @@ def repair_failed_tests(run, state, discovery, dynamic):
           failed_attempt=dynamic["attempt"], artifacts=[x["path"] for x in updated])
 
 
-def record_dynamic_failure(run, state, rdir, exploration, dynamic):
+def record_dynamic_failure(run, state, rdir, exploration, dynamic, *, block_limit=None):
     """Persist consecutive identical dynamic failures and block repeated rework."""
     path = rdir / "retry-state.json"
     previous = json.loads(path.read_text()) if path.is_file() else {"history": []}
@@ -1273,9 +1505,10 @@ def record_dynamic_failure(run, state, rdir, exploration, dynamic):
               "signature": signature,
               "source_tests": sources, "consecutive_count": count}
     history = [*previous.get("history", []), record]
-    blocked = count >= IDENTICAL_DYNAMIC_FAILURE_LIMIT
+    limit = IDENTICAL_DYNAMIC_FAILURE_LIMIT if block_limit is None else int(block_limit)
+    blocked = count >= limit
     retry_state = {"schema_version": 1, "status": "BLOCKED" if blocked else "RETRY_ALLOWED",
-        "limit": IDENTICAL_DYNAMIC_FAILURE_LIMIT, "last_signature": signature,
+        "limit": limit, "last_signature": signature,
         "consecutive_count": count, "history": history,
         "blocked_reason": (f"same dynamic failure observed {count} consecutive times" if blocked else None)}
     save(path, retry_state)
@@ -1400,9 +1633,12 @@ def reopen_blocked_dynamic_retries(run, state):
 
 def finish_round(run, state, round_no, exploration, discovery, dynamic, review):
     work = constraint_state(state)
-    if not result_evidence_valid(dynamic):
+    dataset_mode = bool(state.get("dataset_mode"))
+    dataset_unverified = bool(state.get("dataset_mode")) and (
+        review.get("classification") == "UNVERIFIED" and not result_evidence_valid(dynamic))
+    if not result_evidence_valid(dynamic) and not dataset_unverified:
         raise RuntimeError("A round cannot finish before its candidate-specific dynamic differential passes")
-    review_errors = validate_review(review, Path(state["target"]))
+    review_errors = validate_review(review, Path(state["target"]), dataset_mode=dataset_mode)
     if review_errors:
         raise RuntimeError("Semantic review contract invalid: " + "; ".join(review_errors))
     required = ("candidate_id", "classification", "defect_status", "security_status",
@@ -1423,13 +1659,19 @@ def finish_round(run, state, round_no, exploration, discovery, dynamic, review):
         review["defect_status"] = "UNVERIFIED"
     if review.get("security_status") not in ("VULNERABILITY", "NON_SECURITY", "UNVERIFIED", "KNOWN"):
         review["security_status"] = "UNVERIFIED"
-    if review["classification"] == "CONFIRMED" and review["security_status"] != "VULNERABILITY":
+    if (not dataset_mode and review["classification"] == "CONFIRMED"
+            and review["security_status"] != "VULNERABILITY"):
         review["classification"] = "UNVERIFIED"
     if review["security_status"] in ("VULNERABILITY", "NON_SECURITY") and review["defect_status"] != "DEFECT":
         review["security_status"] = "UNVERIFIED"
     positive_effect = dynamic.get("control_effects", {}).get("positive", "UNKNOWN")
     negative_effect = dynamic.get("control_effects", {}).get("negative", "UNKNOWN")
-    if review["classification"] == "CONFIRMED" and not all(
+    if dataset_mode and review["classification"] == "CONFIRMED":
+        if not dataset_confirmation_valid(review, dynamic):
+            review["classification"] = "UNVERIFIED"
+            review.setdefault("completion_blockers", []).append(
+                "dataset confirmation requires a source-supported defect and an executed PoC trigger")
+    elif not dataset_mode and review["classification"] == "CONFIRMED" and not all(
             (positive_effect == "OBSERVED", negative_effect == "OBSERVED",
              review.get("effect_observed"), review.get("positive_effect_observed"),
              review.get("negative_effect_observed"), not review.get("negative_effect_blocked"),
@@ -1438,7 +1680,7 @@ def finish_round(run, state, round_no, exploration, discovery, dynamic, review):
         review["classification"] = "UNVERIFIED"
         review.setdefault("completion_blockers", []).append(
             "confirmation requires separate positive and unauthorized-negative effect observations")
-    if review["classification"] == "REJECTED" and not (
+    if not dataset_mode and review["classification"] == "REJECTED" and not (
             positive_effect == "OBSERVED" and negative_effect == "BLOCKED"
             and review.get("positive_effect_observed") and not review.get("effect_observed")
             and not review.get("negative_effect_observed") and review.get("negative_effect_blocked")
@@ -1447,6 +1689,12 @@ def finish_round(run, state, round_no, exploration, discovery, dynamic, review):
         review["classification"] = "UNVERIFIED"
         review.setdefault("completion_blockers", []).append(
             "rejection requires an observed authorized positive effect and blocked unauthorized negative effect")
+    if dataset_unverified:
+        review["classification"] = "UNVERIFIED"
+        review["defect_status"] = "UNVERIFIED"
+        review["security_status"] = "UNVERIFIED"
+        review.setdefault("completion_blockers", []).append(
+            "Dataset candidate retained without a valid dynamic differential")
     if not result_evidence_valid(dynamic) or not review.get("next_explorations"):
         review["classification"] = "UNVERIFIED"
         review.setdefault("completion_blockers", []).append("dynamic result or feedback expansion missing")
@@ -1468,6 +1716,7 @@ def finish_round(run, state, round_no, exploration, discovery, dynamic, review):
                             "completed_at": stamp()})
         save(retry_state_path, retry_state)
     review["dynamic_attempt"] = dynamic.get("attempt")
+    review["round"] = round_no
     review_bindings = current_review_bindings(state, rdir, dynamic)
     if review_bindings is not None:
         review["evidence_bindings"] = review_bindings
@@ -1480,8 +1729,12 @@ def finish_round(run, state, round_no, exploration, discovery, dynamic, review):
     if review["classification"] == "CONFIRMED":
         report = render_confirmed_report(run, state, constraint, round_no, discovery, dynamic, review, rdir)
         save(rdir / "review.json", review)
-        submission_workflow = run_confirmed_candidate_pipeline(
-            run, state, rdir, discovery, dynamic, review)
+        if state.get("dataset_mode"):
+            submission_workflow = {"status": "LOCALLY_CONFIRMED_DATASET",
+                                   "dataset_mode": True, "e2e_status": "SKIPPED_BY_DATASET_POLICY"}
+        else:
+            submission_workflow = run_confirmed_candidate_pipeline(
+                run, state, rdir, discovery, dynamic, review)
         review.update({"lifecycle_status": submission_workflow.get("status", "BLOCKED"),
             "internal_report": str(report.relative_to(run)),
             "submission_report": submission_workflow.get("submission_report"),
@@ -1543,6 +1796,10 @@ def finish_round(run, state, round_no, exploration, discovery, dynamic, review):
             "submission_workflow": submission_workflow,
             "review": review
         }
+        if state.get("dataset_mode") and finding["status"] == "UNVERIFIED":
+            finding["verification_attempted"] = True
+            finding["verification_reason"] = (review.get("failure_category")
+                or "PRODUCT_SEMANTICS_UNCLEAR")
         existing = next((x for x in work["finding_queue"] if x["fingerprint"] == fp), None)
         if existing is None:
             existing = next((x for x in work["finding_queue"]
@@ -1555,6 +1812,16 @@ def finish_round(run, state, round_no, exploration, discovery, dynamic, review):
             existing.update(finding)
         else:
             work["finding_queue"].append(finding)
+            existing = finding
+        if state.get("dataset_mode"):
+            bundle = export_dataset_candidate(run, state, finding, discovery, dynamic, review, rdir)
+            finding["dataset_artifacts"] = bundle
+            existing["dataset_artifacts"] = bundle
+            save(Path(run) / bundle["finding"], {**existing,
+                "repository": state["dataset_mode"].get("repository"),
+                "revision": state["dataset_mode"].get("revision", state.get("target_commit")),
+                "classification": review.get("classification"),
+                "report": bundle["report"], "trajectory": bundle["trajectory"]})
         if submission_workflow.get("status") == "REWORK_REQUIRED":
             work["fingerprints"] = [value for value in work.get("fingerprints", []) if value != fp]
         if exploration.get("kind") == "external_rework":
@@ -1579,7 +1846,8 @@ def finish_round(run, state, round_no, exploration, discovery, dynamic, review):
         work, review.get("next_explorations", []), round_no)
     progress_delta = update_round_progress(work, discovery, dynamic, review, round_no)
     for finding in work["finding_queue"]:
-        if (finding.get("status") in ("PENDING", "UNVERIFIED")
+        if (not state.get("dataset_mode")
+                and finding.get("status") in ("PENDING", "UNVERIFIED")
                 and int(finding.get("priority", 50)) >= HIGH_PRIORITY_THRESHOLD
                 and not finding.get("verification_attempted")
                 and not any(x.get("kind") == "candidate_verification"
@@ -1809,11 +2077,23 @@ def resolve_rework_requests(run, finding, outcome=None):
 
 
 def revise_source_analysis(run, state, exploration, rdir, gap, instruction, *, resolve_gap=True):
-    prompt = (round_prompt(state, exploration) + "\n" + instruction + " "
+    prompt = (round_prompt(state, exploration,
+              dataset_path_probe=bool(state.get("dataset_mode"))) + "\n" + instruction + " "
               + json.dumps(gap, ensure_ascii=False))
     revised = attach_baseline(state, call_codex(run, state, "source-analysis-revision", prompt))
     errors = validate_discovery(revised, Path(state["target"]),
-                                [state["current_constraint"]], require_tests=False)
+                                [state["current_constraint"]], require_tests=False,
+                                allow_no_candidate=bool(state.get("dataset_mode")),
+                                allow_missing_validation_intent=bool(state.get("dataset_mode")))
+    if errors and state.get("dataset_mode"):
+        repaired_revision = call_codex(run, state, "source-analysis-revision-repair",
+            prompt + "\nReturn the complete source-analysis object. Correct only these contract errors, "
+            "keep discovery.candidates as an array, and recheck every cited claim: "
+            + json.dumps(errors, ensure_ascii=False))
+        revised = attach_baseline(state, repaired_revision)
+        errors = validate_discovery(revised, Path(state["target"]),
+            [state["current_constraint"]], require_tests=False,
+            allow_no_candidate=True, allow_missing_validation_intent=True)
     if errors:
         save(rdir / "analysis-revision-errors.json", {"errors": errors})
         set_stage_status(state, "source-analysis-revision", "FAILED",
@@ -1836,10 +2116,28 @@ def prepare_round_discovery(run, state, work, exploration, n, rdir):
             revised = revise_source_analysis(run, state, exploration, rdir, gap,
                 "Resume source-analysis revision for this recorded gap. Return analysis only, "
                 "without test source. Recheck every claim against target source:", resolve_gap=False)
+            if is_dataset_no_candidate(state, revised):
+                set_stage_status(state, "source-analysis-revision", "SUCCEEDED",
+                                 outcome="NO_CANDIDATE")
+                save_round_checkpoint(state, revised, rdir)
+                save(rdir / "no-candidate.json", {
+                    "round": state.get("current_round"),
+                    "constraint": state.get("current_constraint"),
+                    "exploration_id": exploration.get("id"),
+                    "reason": revised["discovery"].get("no_candidate_reason")
+                        or "No candidate was returned for this source path."})
+                persist(run, state, "dataset_path_no_candidate",
+                    round=state.get("current_round"),
+                    constraint=state.get("current_constraint"),
+                    exploration=exploration.get("id"))
+                return revised, {"dataset_no_candidate": True}
             generated_tests = call_codex(run, state, "test-generation-after-analysis-revision",
                                          test_generation_prompt(state, revised))
             if generated_tests.get("needs_analysis"):
                 save_analysis_gap(rdir, generated_tests)
+                if state.get("dataset_mode"):
+                    revised["test_artifacts"] = []
+                    return revised, {"analysis_gap": generated_tests}
                 raise RuntimeError("Test designer still reports an unresolved analysis gap")
             artifacts = generated_tests.get("test_artifacts", [])
             errors = validate_repaired_artifacts(artifacts)
@@ -1864,24 +2162,40 @@ def prepare_round_discovery(run, state, work, exploration, n, rdir):
             if analysis_path.is_file():
                 discovery = json.loads(analysis_path.read_text())
             else:
-                generated = call_codex(run, state, "source-analysis", round_prompt(state, exploration))
+                generated = call_codex(run, state, "source-analysis",
+                    round_prompt(state, exploration, dataset_path_probe=bool(state.get("dataset_mode"))))
+                discovery = attach_baseline(state, generated)
+            allow_no_candidate = bool(state.get("dataset_mode"))
+            errors = validate_discovery(discovery, Path(state["target"]),
+                [state["current_constraint"]], require_tests=False,
+                allow_no_candidate=allow_no_candidate,
+                allow_missing_validation_intent=allow_no_candidate)
+            if errors:
+                generated = call_codex(run, state, "source-analysis-repair",
+                    round_prompt(state, exploration, dataset_path_probe=allow_no_candidate) +
+                    "\nCorrect only these analysis contract errors and recheck the cited source: " +
+                    json.dumps(errors))
                 discovery = attach_baseline(state, generated)
                 errors = validate_discovery(discovery, Path(state["target"]),
-                                            [state["current_constraint"]], require_tests=False)
-                if errors:
-                    generated = call_codex(run, state, "source-analysis-repair",
-                        round_prompt(state, exploration) +
-                        "\nCorrect only these analysis contract errors and recheck the cited source: " +
-                        json.dumps(errors))
-                    discovery = attach_baseline(state, generated)
-                    errors = validate_discovery(discovery, Path(state["target"]),
-                                                [state["current_constraint"]], require_tests=False)
-                if errors:
-                    set_stage_status(state, "source-analysis", "FAILED",
-                                     failure_category="ANALYSIS_CONTRACT", errors=errors)
-                    persist(run, state, "source_analysis_contract_failed", errors=errors)
-                    raise RuntimeError("Source analysis contract failed: " + "; ".join(errors))
-                save_round_checkpoint(state, discovery, rdir)
+                    [state["current_constraint"]], require_tests=False,
+                    allow_no_candidate=allow_no_candidate,
+                    allow_missing_validation_intent=allow_no_candidate)
+            if errors:
+                set_stage_status(state, "source-analysis", "FAILED",
+                                 failure_category="ANALYSIS_CONTRACT", errors=errors)
+                persist(run, state, "source_analysis_contract_failed", errors=errors)
+                raise RuntimeError("Source analysis contract failed: " + "; ".join(errors))
+            save_round_checkpoint(state, discovery, rdir)
+            if is_dataset_no_candidate(state, discovery):
+                set_stage_status(state, "source-analysis", "SUCCEEDED", outcome="NO_CANDIDATE")
+                save(rdir / "no-candidate.json", {
+                    "round": n, "constraint": state["current_constraint"],
+                    "exploration_id": exploration.get("id"),
+                    "reason": discovery["discovery"].get("no_candidate_reason")
+                        or "No candidate was returned for this source path."})
+                persist(run, state, "dataset_path_no_candidate", round=n,
+                    constraint=state["current_constraint"], exploration=exploration.get("id"))
+                return discovery, {"dataset_no_candidate": True}
             plan_path = rdir / "test-plan.json"
             plan = json.loads(plan_path.read_text()) if plan_path.is_file() else {}
             analysis_sha = hashlib.sha256(analysis_path.read_bytes()).hexdigest()
@@ -1913,6 +2227,9 @@ def prepare_round_discovery(run, state, work, exploration, n, rdir):
                                                  test_generation_prompt(state, discovery))
                     if generated_tests.get("needs_analysis"):
                         save_analysis_gap(rdir, generated_tests)
+                        if state.get("dataset_mode"):
+                            discovery["test_artifacts"] = []
+                            return discovery, {"analysis_gap": generated_tests}
                         raise RuntimeError("Test designer still reports an unresolved analysis gap")
                 artifacts = generated_tests.get("test_artifacts", [])
                 errors = validate_repaired_artifacts(artifacts)
@@ -1964,7 +2281,9 @@ def prepare_round_discovery(run, state, work, exploration, n, rdir):
     # Separate the cumulative editable test plan from its immutable attempt snapshots.
     if discovery.get("test_artifacts") and not (rdir / "test-plan.json").is_file():
         save(rdir / "test-plan.json", {"revision": 1, "test_artifacts": discovery["test_artifacts"]})
-    errors = validate_discovery(discovery, Path(state["target"]), [state["current_constraint"]])
+    dataset_contract = bool(state.get("dataset_mode"))
+    errors = validate_discovery(discovery, Path(state["target"]),
+        [state["current_constraint"]], allow_missing_validation_intent=dataset_contract)
     if errors:
         repair_prompt = round_prompt(state, exploration) + (
             "\nPrevious JSON failed these machine evidence checks. Correct only the output shape/citations, "
@@ -1972,7 +2291,8 @@ def prepare_round_discovery(run, state, work, exploration, n, rdir):
         )
         discovery = attach_baseline(state, call_codex(run, state, "discovery-repair", repair_prompt))
         save_round_checkpoint(state, discovery, rdir)
-        errors = validate_discovery(discovery, Path(state["target"]), [state["current_constraint"]])
+        errors = validate_discovery(discovery, Path(state["target"]),
+            [state["current_constraint"]], allow_missing_validation_intent=dataset_contract)
     if errors:
         save(rdir / "contract-errors.json", {"errors": errors})
         set_stage_status(state, "discovery-validation", "FAILED",
@@ -1990,6 +2310,67 @@ def prepare_round_discovery(run, state, work, exploration, n, rdir):
     return discovery, None
 
 
+def dataset_unverified_review(state, discovery, reason, failure_category):
+    candidates = discovery.get("discovery", {}).get("candidates", [])
+    wanted_id = discovery.get("analysis", {}).get("candidate_id")
+    candidate = next((item for item in candidates if item.get("candidate_id") == wanted_id),
+                     candidates[0] if candidates else {})
+    evidence = candidate.get("evidence") or discovery.get("analysis", {}).get("evidence") or []
+    if not evidence:
+        for step in discovery.get("analysis", {}).get("trace", []):
+            item = step.get("evidence")
+            if isinstance(item, dict):
+                evidence.append(item)
+    feedback = discovery.get("proposed_feedback", {}).get("next_explorations", [])
+    if not feedback:
+        feedback = [{"question": "Explore a distinct entrypoint or boundary for this constraint after preserving the unresolved candidate.",
+                     "boundary": "alternate-boundary:" + str(candidate.get("mechanism_key") or wanted_id or "unresolved"),
+                     "priority": max(10, int(candidate.get("priority", 50)) - 10)}]
+    return {
+        "candidate_id": wanted_id or candidate.get("candidate_id", "UNASSIGNED"),
+        "classification": "UNVERIFIED",
+        "defect_status": "UNVERIFIED",
+        "security_status": "UNVERIFIED",
+        "effect_observed": False,
+        "positive_control_passed": False,
+        "negative_control_passed": False,
+        "positive_effect_observed": False,
+        "negative_effect_observed": False,
+        "negative_effect_blocked": False,
+        "authorization_semantics": "Not resolved because the dynamic differential or required source evidence was unavailable.",
+        "alternative_explanations": [],
+        "evidence": evidence,
+        "dynamic_basis": reason,
+        "confidence": 0,
+        "coverage_updates": [],
+        "next_explorations": feedback,
+        "completion_blockers": [reason],
+        "failure_category": failure_category,
+        "semantic_review_status": "NOT_RUN_DYNAMIC_OR_EVIDENCE_UNAVAILABLE",
+    }
+
+
+def dataset_confirmation_valid(review, dynamic):
+    """Dataset confirmation needs a supported defect and an executed PoC trigger."""
+    return (review.get("defect_status") == "DEFECT"
+            and review.get("security_status") in {"VULNERABILITY", "NON_SECURITY"}
+            and result_evidence_valid(dynamic)
+            and bool(dynamic.get("results"))
+            and all(item.get("dataset_poc_triggered") is True
+                    for item in dynamic.get("results", [])))
+
+
+def dataset_unavailable_dynamic(state, round_no, reason, failure_category):
+    return {"schema_version": 3, "recorded_at": stamp(), "project": state["project"],
+        "target_commit": state.get("target_commit"),
+        "environment_id": state.get("environment_id"),
+        "round": round_no, "constraint": state["current_constraint"], "attempt": 0,
+        "results": [], "control_effects": {"positive": "UNKNOWN", "negative": "UNKNOWN"},
+        "network_isolation": {"status": "NOT_RUN"},
+        "evidence_valid": False, "total_reported_tests": 0,
+        "failure_category": failure_category, "failure_reason": reason}
+
+
 def run_round(run, state, skip_pending=None):
     skip_pending = skip_pending or set()
     pending_pipeline = next((finding for work in state.get("constraint_states", {}).values()
@@ -1999,7 +2380,8 @@ def run_round(run, state, skip_pending=None):
     if pending_pipeline:
         run_pending_submission_workflow(run, state, pending_pipeline)
         return True
-    queue_high_priority_verifications(state)
+    if not state.get("dataset_mode"):
+        queue_high_priority_verifications(state)
     rediscovery = next((cid for cid in state["constraints"]
         if constraint_state(state, cid).get("progress", {}).get("global_rediscovery", {}).get("pending")
         and not has_high_priority_unverified(state)
@@ -2008,6 +2390,40 @@ def run_round(run, state, skip_pending=None):
     if rediscovery:
         return run_global_rediscovery(run, state, rediscovery)
     selection = select_next_exploration(state, skip_pending)
+    if selection is None and state.get("dataset_mode"):
+        budget = state.get("budget", {})
+        if (budget.get("rounds_started", 0) < budget.get("max_rounds", 0)
+                and budget.get("codex_calls", 0) < budget.get("max_codex_calls", 0)):
+            for cid in state["constraints"]:
+                work = constraint_state(state, cid)
+                if (work.get("current_round") is not None
+                        or work.get("rounds_started", 0) >= budget.get("max_rounds", 0)
+                        or any(item.get("status") in ("open", "in_progress")
+                               for item in work.get("exploration_queue", []))):
+                    continue
+                next_round = work.get("rounds_started", 0) + 1
+                continuation_paths = {
+                    2: ("public-entrypoint", "Trace a separate public entry point and follow caller-controlled input to the constrained final effect."),
+                    3: ("state-transition", "Inspect an independent state transition and identify who controls each value before the constrained effect."),
+                    4: ("serialized-action", "Trace a separate serialization or persistence boundary and compare reconstructed action state with the constrained effect."),
+                    5: ("error-retry-path", "Inspect a distinct error, retry, or delegation path for changes to the constrained effect."),
+                }
+                path_kind, path_question = continuation_paths.get(
+                    next_round, (f"additional-path-{next_round}",
+                                 "Inspect a distinct source path and trace its behavior to the constrained effect."))
+                constraint_focus = ("final-effect authority" if cid == "F1"
+                                    else "approval and deferred-action state")
+                added, _ = add_feedback_explorations(work, [{
+                    "question": (f"For constraint {cid} ({constraint_focus}), round {next_round}: "
+                                 f"{path_question} Ground the analysis in exact local source evidence."),
+                    "boundary": f"dataset-{path_kind}",
+                    "priority": 50,
+                }], next_round)
+                if added:
+                    persist(run, state, "dataset_fallback_exploration_added",
+                            constraint=cid, round=next_round)
+                    selection = select_next_exploration(state, skip_pending)
+                break
     if selection is None:
         has_pending = any(work.get("current_round") is not None
                           for work in state["constraint_states"].values())
@@ -2035,8 +2451,55 @@ def run_round(run, state, skip_pending=None):
     rdir = round_directory(run, state, n)
     rdir.mkdir(parents=True, exist_ok=True)
     discovery, deferred = prepare_round_discovery(run, state, work, exploration, n, rdir)
-    if deferred:
+    if deferred and deferred.get("dataset_no_candidate"):
+        exploration["status"] = "explored"
+        exploration["last_attempt"] = {"round": n, "result": "no_candidate"}
+        work["current_round"] = None
+        work.setdefault("progress", {}).setdefault("no_candidate_paths", 0)
+        work["progress"]["no_candidate_paths"] += 1
+        record = {"round": n, "exploration_id": exploration.get("id"),
+                  "candidate_id": None, "constraint": constraint,
+                  "discovery_contract": "dataset_no_candidate", "dynamic_passed": False,
+                  "reported_test_count": 0, "classification": "NO_CANDIDATE",
+                  "progress_delta": {"no_candidate_paths": 1}}
+        state.setdefault("rounds", []).append(record)
+        work.setdefault("rounds", []).append(record)
+        state["current_round"] = None
+        state["current_constraint"] = None
+        state["current_stage"] = None
+        state["run_status"] = "CONTINUE"
+        persist(run, state, "dataset_no_candidate_path_finished", **record)
+        return True
+    if deferred and not (state.get("dataset_mode") and deferred.get("analysis_gap")):
         return deferred
+    dataset = state.get("dataset_mode") or {}
+    if deferred and deferred.get("analysis_gap"):
+        reason = str(deferred["analysis_gap"].get("reason") or
+                     "Source evidence remained insufficient after the bounded source review.")
+        dynamic = dataset_unavailable_dynamic(state, n, reason, "SOURCE_EVIDENCE_INSUFFICIENT")
+        save(rdir / "dynamic-result.json", dynamic)
+        review = dataset_unverified_review(state, discovery, reason, "SOURCE_EVIDENCE_INSUFFICIENT")
+        plan_path = rdir / "test-plan.json"
+        if not plan_path.is_file():
+            analysis_path = rdir / "analysis.json"
+            save(plan_path, {"revision": 0, "analysis_sha256": (
+                hashlib.sha256(analysis_path.read_bytes()).hexdigest() if analysis_path.is_file() else None),
+                "test_artifacts": []})
+        finish_round(run, state, n, exploration, discovery, dynamic, review)
+        return True
+    if dataset.get("execution_mode") == "source_only":
+        reason = dataset.get("image_unavailable_reason") or "No network-isolated dynamic execution environment is available."
+        dynamic = dataset_unavailable_dynamic(state, n, reason, "ENVIRONMENT_LIMITATION")
+        save(rdir / "dynamic-result.json", dynamic)
+        review = dataset_unverified_review(state, discovery, reason, "ENVIRONMENT_LIMITATION")
+        plan_path = rdir / "test-plan.json"
+        if not plan_path.is_file():
+            analysis_path = rdir / "analysis.json"
+            save(plan_path, {"revision": 0, "analysis_sha256": (
+                hashlib.sha256(analysis_path.read_bytes()).hexdigest() if analysis_path.is_file() else None),
+                "test_artifacts": discovery.get("test_artifacts", [])})
+        finish_round(run, state, n, exploration, discovery, dynamic, review)
+        return True
     dynamic_path = rdir / "dynamic-result.json"
     if dynamic_path.is_file():
         dynamic = json.loads(dynamic_path.read_text())
@@ -2081,19 +2544,26 @@ def run_round(run, state, skip_pending=None):
         state["current_stage"] = "dynamic-validation"
         set_stage_status(state, "dynamic-validation", "RUNNING", attempt=attempt_no)
         persist(run, state, "dynamic_started", round=n, attempt=attempt_no)
-        dynamic = run_tests(run, state, artifacts, n, attempt_no)
+        if state.get("dataset_mode", {}).get("execution_mode") == "local":
+            dynamic = run_tests(run, state, artifacts, n, attempt_no, local_network_only=True)
+        else:
+            dynamic = run_tests(run, state, artifacts, n, attempt_no)
         bind_dynamic_attempt(rdir, dynamic)
         state["current_stage"] = None
         state["run_status"] = "CONTINUE"
         failure_category = None
         if not dynamic["evidence_valid"]:
             results = dynamic.get("results", [])
-            if any(x.get("runner_error") or x.get("exit_code") in (124, 127) for x in results):
-                failure_category = "ENVIRONMENT"
-            elif any(x.get("exit_code") != 0 for x in results):
-                failure_category = "TEST_OR_PRODUCT_BEHAVIOR"
+            if (any(x.get("runner_error") or x.get("exit_code") in (124, 127)
+                    or x.get("network_isolation", {}).get("status") != "ENFORCED" for x in results)):
+                failure_category = "ENVIRONMENT_LIMITATION"
             else:
-                failure_category = "EVIDENCE_CONTRACT"
+                failure_category = "TEST_CONSTRUCTION_ERROR"
+            dynamic["failure_category"] = failure_category
+            dynamic["failure_reason"] = "; ".join(
+                filter(None, [x.get("runner_error") for x in results])) or (
+                "Runner output did not satisfy the dynamic evidence contract")
+            bind_dynamic_attempt(rdir, dynamic)
         set_stage_status(state, "dynamic-validation",
                          "SUCCEEDED" if dynamic["evidence_valid"] else "FAILED",
                          attempt=attempt_no, evidence_valid=dynamic["evidence_valid"],
@@ -2119,8 +2589,25 @@ def run_round(run, state, skip_pending=None):
                     "kind": "toctou_timing_followup"}], n)
                 persist(run, state, "d6_timing_failure_feedback_queued", round=n, attempt=attempt_no,
                         added=added, merges=merges, errors=timing_errors)
-            if record_dynamic_failure(run, state, rdir, exploration, dynamic):
+            dataset_attempt_limit = int(dataset.get("max_dynamic_attempts", 3)) if dataset else None
+            block_limit = (dataset_attempt_limit + 1 if dataset_attempt_limit else None)
+            if record_dynamic_failure(run, state, rdir, exploration, dynamic,
+                                      block_limit=block_limit):
                 return {"dynamic_failed_constraint": dynamic["constraint"]}
+            if dataset_attempt_limit and attempt_no >= dataset_attempt_limit:
+                retry_path = rdir / "retry-state.json"
+                retry = json.loads(retry_path.read_text()) if retry_path.is_file() else {}
+                retry.update({"status": "EXHAUSTED", "max_dynamic_attempts": dataset_attempt_limit,
+                              "exhausted_at_attempt": attempt_no,
+                              "failure_category": failure_category,
+                              "failure_reason": dynamic.get("failure_reason")})
+                save(retry_path, retry)
+                save(rdir / "dynamic-result.json", dynamic)
+                review = dataset_unverified_review(state, discovery,
+                    dynamic.get("failure_reason") or "Dynamic evidence was not validated within the configured attempt limit.",
+                    failure_category or "TEST_CONSTRUCTION_ERROR")
+                finish_round(run, state, n, exploration, discovery, dynamic, review)
+                return True
             try:
                 repair_failed_tests(run, state, discovery, dynamic)
             except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
@@ -2143,7 +2630,8 @@ def run_round(run, state, skip_pending=None):
                           else saved_review.get("evidence_bindings") == expected_bindings)
         if (saved_review.get("dynamic_attempt") == dynamic.get("attempt")
                 and bindings_match
-                and not validate_review(saved_review, Path(state["target"]))):
+                and not validate_review(saved_review, Path(state["target"]),
+                                        dataset_mode=bool(state.get("dataset_mode")))):
             review = saved_review
         else:
             archive = run / "evidence" / state["current_constraint"] / (
@@ -2165,8 +2653,75 @@ def run_command(run, rounds=None, *, add_rounds=0, add_codex_calls=0, retry_bloc
             fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
             raise RuntimeError(f"This run is already active: {run}") from exc
-        _run_command_locked(run, rounds, add_rounds=add_rounds,
-                            add_codex_calls=add_codex_calls, retry_blocked=retry_blocked)
+        state = load_state(run)
+        dataset = state.get("dataset_mode") or {}
+        prior_target = os.environ.get("AGENT_HUNT_TARGET_DIR")
+        prior_workspace = os.environ.get("AGENT_HUNT_CODEX_WORKSPACE")
+        if dataset:
+            os.environ["AGENT_HUNT_TARGET_DIR"] = state["target"]
+            os.environ["AGENT_HUNT_CODEX_WORKSPACE"] = state["target"]
+        try:
+            if dataset.get("execution_mode") == "image":
+                try:
+                    start_dataset_container(run, state)
+                except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+                    stop_dataset_container(state)
+                    if platform.system() == "Darwin" and shutil.which("sandbox-exec"):
+                        dataset["execution_mode"] = "local"
+                    else:
+                        dataset["execution_mode"] = "source_only"
+                    dataset["image_unavailable_reason"] = (
+                        f"Image startup failed ({type(exc).__name__}): {exc}")
+                    persist(run, state, "dataset_image_unavailable",
+                            image=dataset.get("image"),
+                            fallback=dataset["execution_mode"],
+                            reason=dataset["image_unavailable_reason"])
+            _run_command_locked(run, rounds, add_rounds=add_rounds,
+                                add_codex_calls=add_codex_calls, retry_blocked=retry_blocked)
+        finally:
+            if dataset.get("execution_mode") == "image":
+                stop_dataset_container(state)
+            if prior_target is None:
+                os.environ.pop("AGENT_HUNT_TARGET_DIR", None)
+            else:
+                os.environ["AGENT_HUNT_TARGET_DIR"] = prior_target
+            if prior_workspace is None:
+                os.environ.pop("AGENT_HUNT_CODEX_WORKSPACE", None)
+            else:
+                os.environ["AGENT_HUNT_CODEX_WORKSPACE"] = prior_workspace
+
+
+def start_dataset_container(run, state):
+    dataset = state["dataset_mode"]
+    docker = shutil.which("docker")
+    if not docker:
+        raise RuntimeError("Docker is required for image-backed dataset mode")
+    container = dataset["container_name"]
+    image = dataset["image"]
+    inspect = subprocess.run([docker, "image", "inspect", image], text=True,
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    if inspect.returncode:
+        raise RuntimeError(f"Dataset image is not available locally: {image}")
+    for path in (run / "tests", run / "scratch"):
+        path.mkdir(parents=True, exist_ok=True)
+    command = [docker, "run", "--pull=never", "-d", "--network", "none", "--cpus", "2",
+        "--memory", "4g", "--pids-limit", "512", "--name", container,
+        "-v", f"{Path(state['target']).resolve()}:/workspace/source:ro",
+        "-v", f"{(run / 'tests').resolve()}:/workspace/run/tests:ro",
+        "-v", f"{(run / 'scratch').resolve()}:/workspace/run/scratch:rw",
+        "--entrypoint", "sh", image, "-lc", "while :; do sleep 3600; done"]
+    result = subprocess.run(command, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    if result.returncode:
+        raise RuntimeError(f"Could not start isolated dataset image: {result.stdout.strip()}")
+    event(run, "dataset_image_started", image=image, container=container,
+          network="none", source_mount="read-only", run_tests_mount="read-only")
+
+
+def stop_dataset_container(state):
+    dataset = state.get("dataset_mode") or {}
+    if dataset.get("container_name") and shutil.which("docker"):
+        subprocess.run([shutil.which("docker"), "rm", "-f", dataset["container_name"]],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
 
 def guard_target_identity(run, state):
     if not state.get("target_commit") or not state.get("target_initial_snapshot"):
@@ -2309,6 +2864,14 @@ def _run_command_locked(run, rounds=None, *, add_rounds=0, add_codex_calls=0, re
             (state["budget"]["rounds_started"] >= state["budget"]["max_rounds"] or
              state["budget"]["codex_calls"] >= state["budget"]["max_codex_calls"]))
         refresh_run_status(state, budget_paused=budget_paused)
+        if (state.get("dataset_mode") and not pending
+                and state["budget"]["rounds_started"] >= state["budget"]["max_rounds"]):
+            # The configured dataset round budget completes this constraint even if
+            # feedback exploration items remain open beyond that declared budget.
+            state["run_status"] = "COMPLETE"
+            persist(run, state, "dataset_round_budget_completed",
+                    rounds_started=state["budget"]["rounds_started"],
+                    configured_rounds=state["budget"]["max_rounds"])
         if pending and state["run_status"] not in ("PAUSED_BUDGET", "COMPLETE", "BLOCKED"):
             state["run_status"] = "CONTINUE"
         persist(run, state, "checkpoint")
@@ -2372,6 +2935,23 @@ def show_status(run):
            if stage_key_for_round else {}, "statistics": statistics(state)},
         indent=2, ensure_ascii=False))
 
+
+DATASET_CONSTRAINTS = dataset_engine.DATASET_CONSTRAINTS
+dataset_matrix = dataset_engine.dataset_matrix
+
+
+def dataset_command(args):
+    return dataset_engine.dataset_command(args, sys.modules[__name__])
+
+
+def dataset_batch_command(args):
+    return dataset_engine.dataset_batch_command(args, sys.modules[__name__])
+
+
+def dataset_evaluate_command(args):
+    return dataset_engine.dataset_evaluate_command(args, sys.modules[__name__])
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     sp = p.add_subparsers(dest="cmd", required=True)
@@ -2396,6 +2976,7 @@ def main():
     rs.add_argument("--add-codex-calls", type=int, default=0)
     rs.add_argument("--retry-blocked", action="store_true",
                     help="After reviewing/correcting artifacts, reopen tasks blocked by repeated identical dynamic failures")
+    dataset_engine.add_dataset_parsers(sp, RESEARCH)
     s = sp.add_parser("status")
     s.add_argument("run_dir", type=Path)
     rb = sp.add_parser("rebuild")
@@ -2403,6 +2984,12 @@ def main():
     a = p.parse_args()
     if a.cmd == "init":
         print(init_run(a))
+    elif a.cmd == "dataset":
+        dataset_command(a)
+    elif a.cmd == "dataset-batch":
+        dataset_batch_command(a)
+    elif a.cmd == "dataset-evaluate":
+        dataset_evaluate_command(a)
     elif a.cmd == "status":
         show_status(a.run_dir.resolve())
     elif a.cmd == "rebuild":

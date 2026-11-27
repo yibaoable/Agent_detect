@@ -72,6 +72,14 @@ def result_evidence_valid(result):
     """Prefer the explicit field while continuing to read archived all_passed records."""
     return result.get("evidence_valid", result.get("all_passed", False)) is True
 
+
+def dataset_poc_result_valid(result):
+    """A dataset PoC must execute successfully and record its observed trigger marker."""
+    return (result.get("exit_code") == 0
+            and int(result.get("reported_test_count", 0) or 0) > 0
+            and result.get("target_unchanged") is True
+            and result.get("dataset_poc_triggered") is True)
+
 def fmt(x, vals):
     if isinstance(x, str):
         return x.format(**vals)
@@ -125,6 +133,8 @@ def environment_snapshot(state, project_profiles, snapshot_target):
         "runner_executable_stat": executable_stat,
         "runner_command_sha256": hashlib.sha256(runner_text.encode()).hexdigest(),
         "profile": profile, "dependency_files": files,
+        "dataset_image": (state.get("dataset_mode", {}).get("image_id")
+                          if state.get("dataset_mode", {}).get("execution_mode") == "image" else None),
         "host_environment_sha256": host_env_sha,
         "python": sys.version, "platform": platform.platform(),
     }
@@ -138,6 +148,10 @@ def run_tests(run, state, artifacts, round_no, attempt_no, *, project_profiles,
     profile = state.get("project_test_profile") or project_profiles[state["project"]]["test"]
     current_environment = environment_snapshot(state, project_profiles, snapshot_target)
     target = Path(state["target"])
+    dataset = state.get("dataset_mode", {})
+    image_mode = dataset.get("execution_mode") == "image"
+    if dataset and dataset.get("execution_mode") == "source_only":
+        raise RuntimeError("Dataset dynamic tests are disabled: no isolated image/local runner is available")
     results = []
     rdir = make_round_directory(run, state, round_no)
     constraint = state["current_constraint"]
@@ -163,15 +177,39 @@ def run_tests(run, state, artifacts, round_no, attempt_no, *, project_profiles,
         test_digest = hashlib.sha256(snapshot.read_bytes()).hexdigest()
         test_workspace = run / "scratch" / constraint / f"round-{round_no:02d}" / f"attempt-{attempt_no:02d}" / f"test-{i+1:02d}"
         test_workspace.mkdir(parents=True, exist_ok=True)
-        vals = {"target": str(target), "run_dir": str(run),
-                "test_dir": str(snapshot.parent), "test_file": str(snapshot), "test_workspace": str(test_workspace)}
-        runner = shlex.split(os.environ.get(profile.get("runner_env", ""), profile["runner_default"]))
-        cmd = runner + fmt(profile["argv"], vals)
-        network_isolation = {"status": "NOT_REQUESTED"}
+        if image_mode:
+            relative_test = snapshot.relative_to(run).as_posix()
+            relative_test_dir = snapshot.parent.relative_to(run).as_posix()
+            relative_workspace = test_workspace.relative_to(run).as_posix()
+            vals = {"target": "/workspace/source", "run_dir": "/workspace/run",
+                    "test_dir": f"/workspace/run/{relative_test_dir}",
+                    "test_file": f"/workspace/run/{relative_test}",
+                    "test_workspace": f"/workspace/run/{relative_workspace}"}
+        else:
+            vals = {"target": str(target), "run_dir": str(run),
+                    "test_dir": str(snapshot.parent), "test_file": str(snapshot),
+                    "test_workspace": str(test_workspace)}
+        runner_text = (profile["runner_default"] if image_mode else
+            os.environ.get(profile.get("runner_env", ""), profile["runner_default"]))
+        runner = shlex.split(runner_text)
+        test_argv = runner + fmt(profile["argv"], vals)
+        if image_mode:
+            cmd = ["docker", "exec", "-w", str(Path("/workspace/source") /
+                    profile.get("cwd", ".")), "--env", "TMPDIR=" + vals["test_workspace"],
+                   "--env", "TMP=" + vals["test_workspace"], "--env",
+                   "TEMP=" + vals["test_workspace"], "--env",
+                   "AGENT_HUNT_TEST_WORKSPACE=" + vals["test_workspace"], "--env",
+                   "AGENT_HUNT_TARGET_ROOT=/workspace/source"]
+            cmd.extend([dataset["container_name"], *test_argv])
+            network_isolation = {"status": "ENFORCED", "backend": "Docker", "network": "none"}
+        else:
+            cmd = test_argv
+            network_isolation = {"status": "NOT_REQUESTED"}
         sandbox_error = None
-        if local_network_only:
+        if local_network_only and not image_mode:
             try:
-                cmd, network_isolation = sandbox_local_network(cmd)
+                cmd, network_isolation = sandbox_local_network(cmd,
+                    readonly_path=(target if dataset else None))
             except RuntimeError as exc:
                 sandbox_error = str(exc)
                 network_isolation = {"status": "UNAVAILABLE", "network": "unverified"}
@@ -185,7 +223,17 @@ def run_tests(run, state, artifacts, round_no, attempt_no, *, project_profiles,
                     "TMP": str(test_workspace), "TEMP": str(test_workspace),
                     "AGENT_HUNT_TEST_WORKSPACE": str(test_workspace),
                     "AGENT_HUNT_TARGET_ROOT": str(target)})
-        if state["project"] == "openclaw" and snapshot.suffix in {".ts", ".js"}:
+        if image_mode:
+            # Docker's network namespace is disabled; only pass non-secret test variables.
+            container_position = cmd.index(dataset["container_name"])
+            profile_env_args = []
+            for key, value in profile.get("env", {}).items():
+                profile_env_args.extend(["--env", f"{key}={fmt(value, vals)}"])
+            profile_env_args.extend(["--env", "HF_HUB_OFFLINE=1", "--env", "TRANSFORMERS_OFFLINE=1",
+                                     "--env", "NO_PROXY=localhost,127.0.0.1,::1"])
+            cmd[container_position:container_position] = profile_env_args
+            cwd = Path(vals["target"]) / profile.get("cwd", ".")
+        if not image_mode and state["project"] == "openclaw" and snapshot.suffix in {".ts", ".js"}:
             # OpenClaw's unit config uses an allowlisted include set and otherwise
             # ignores isolated research tests stored outside the target checkout.
             # Supply a per-attempt include file so Vitest executes the exact
@@ -193,7 +241,7 @@ def run_tests(run, state, artifacts, round_no, attempt_no, *, project_profiles,
             include_file = test_workspace / "vitest-include.json"
             include_file.write_text(json.dumps([str(snapshot)]))
             env["OPENCLAW_VITEST_INCLUDE_FILE"] = str(include_file)
-        if "LANGFLOW_CONFIG_DIR" in env:
+        if not image_mode and "LANGFLOW_CONFIG_DIR" in env:
             env["LANGFLOW_CONFIG_DIR"] = str(test_workspace / "config")
         out = log_dir / f"round-{round_no:02d}-attempt-{attempt_no:02d}-test-{i+1:02d}.stdout"
         err = log_dir / f"round-{round_no:02d}-attempt-{attempt_no:02d}-test-{i+1:02d}.stderr"
@@ -208,8 +256,11 @@ def run_tests(run, state, artifacts, round_no, attempt_no, *, project_profiles,
         else:
             try:
                 with out.open("w") as so, err.open("w") as se:
-                    proc = subprocess.run(cmd, cwd=cwd, env=env, stdout=so, stderr=se,
-                                          text=True, timeout=600)
+                    timeout_seconds = int(dataset.get("test_timeout_seconds",
+                        profile.get("timeout_seconds", 600)))
+                    proc = subprocess.run(cmd, cwd=(None if image_mode else cwd),
+                                          env=(None if image_mode else env), stdout=so, stderr=se,
+                                          text=True, timeout=timeout_seconds)
                 exit_code = proc.returncode
             except (OSError, subprocess.TimeoutExpired) as exc:
                 runner_error = f"{type(exc).__name__}: {exc}"
@@ -218,6 +269,7 @@ def run_tests(run, state, artifacts, round_no, attempt_no, *, project_profiles,
                     se.write(f"\nAGENT_HUNT_RUNNER_ERROR={runner_error}\n")
         unchanged = before == snapshot_target(target)
         text = out.read_text(errors="replace") + "\n" + err.read_text(errors="replace")
+        dataset_poc_triggered = text.count("AGENT_DETECT_POC_TRIGGERED") == 1
         if local_network_only and "sandbox_apply: Operation not permitted" in text:
             network_isolation = {**network_isolation, "status": "FAILED"}
             runner_error = "macOS refused to apply the loopback-only sandbox"
@@ -258,6 +310,7 @@ def run_tests(run, state, artifacts, round_no, attempt_no, *, project_profiles,
             "reported_test_count": count, "target_unchanged": unchanged,
             "control_observations": controls, "sensitive_effect": overall_effect,
             "control_effects": control_effects, "effect_marker_counts": effect_counts,
+            "dataset_poc_triggered": dataset_poc_triggered,
             "legacy_effect_contract": effect_contract, "legacy_sensitive_effect": legacy_effect,
             "runner_error": runner_error,
             "toctou_observation": None, "toctou_contract_error": None,
@@ -267,14 +320,19 @@ def run_tests(run, state, artifacts, round_no, attempt_no, *, project_profiles,
             observation, observation_error = parse_toctou_observation(text)
             results[-1]["toctou_observation"] = observation
             results[-1]["toctou_contract_error"] = observation_error
-    isolation_valid = (not local_network_only or all(
+    network_required = local_network_only or image_mode
+    isolation_valid = (not network_required or all(
         x.get("network_isolation", {}).get("status") == "ENFORCED" for x in results))
-    evidence_valid = bool(results) and isolation_valid and all(x["exit_code"] == 0 and x["reported_test_count"] > 0
-            and x["target_unchanged"] and all(x["control_observations"].values())
-            and effects_valid_for_result(x)
-            and (constraint != "D6" or (x.get("toctou_observation") is not None
-                 and not x.get("toctou_contract_error")))
-            for x in results)
+    if dataset:
+        evidence_valid = bool(results) and isolation_valid and all(dataset_poc_result_valid(x)
+                                                                   for x in results)
+    else:
+        evidence_valid = bool(results) and isolation_valid and all(x["exit_code"] == 0 and x["reported_test_count"] > 0
+                and x["target_unchanged"] and all(x["control_observations"].values())
+                and effects_valid_for_result(x)
+                and (constraint != "D6" or (x.get("toctou_observation") is not None
+                     and not x.get("toctou_contract_error")))
+                for x in results)
     result = {"schema_version": 3, "recorded_at": timestamp(), "project": state["project"],
         "target_commit": state.get("target_commit"),
         "environment_id": current_environment["environment_id"],
@@ -285,8 +343,8 @@ def run_tests(run, state, artifacts, round_no, attempt_no, *, project_profiles,
             key: aggregate_effect([x["control_effects"][key] for x in results])
             for key in ("positive", "negative")
         },
-        "network_isolation": {"status": "ENFORCED" if local_network_only and results and isolation_valid
-                              else "NOT_REQUESTED" if not local_network_only else "FAILED"},
+        "network_isolation": {"status": "ENFORCED" if network_required and results and isolation_valid
+                              else "NOT_REQUESTED" if not network_required else "FAILED"},
         "evidence_valid": evidence_valid,
         "total_reported_tests": sum(x["reported_test_count"] for x in results)}
     save_json(rdir / f"dynamic-attempt-{attempt_no:02d}.json", result)
@@ -313,15 +371,23 @@ LOCAL_NETWORK_PROFILE = (
 )
 
 
-def sandbox_local_network(command):
+def sandbox_local_network(command, *, readonly_path=None):
     """Wrap a command in a fail-closed macOS loopback-only network sandbox."""
     if sys.platform != "darwin":
         raise RuntimeError(f"loopback-only sandbox is unavailable on {sys.platform}")
     executable = shutil.which("sandbox-exec")
     if not executable:
         raise RuntimeError("macOS sandbox-exec is unavailable; refusing an unsandboxed PoC run")
-    return [executable, "-p", LOCAL_NETWORK_PROFILE, *command], {
-        "status": "ENFORCED", "backend": "macOS Seatbelt", "network": "loopback-only"}
+    profile = LOCAL_NETWORK_PROFILE
+    if readonly_path is not None:
+        # Generated PoCs may write only in their isolated test workspace, never in
+        # the exact-revision source tree mounted for inspection.
+        protected = json.dumps(str(Path(readonly_path).resolve()))
+        profile = profile.replace("(allow default)",
+            f"(allow default) (deny file-write* (subpath {protected}))")
+    return [executable, "-p", profile, *command], {
+        "status": "ENFORCED", "backend": "macOS Seatbelt", "network": "loopback-only",
+        "source_write_protection": "ENFORCED" if readonly_path is not None else "NOT_REQUESTED"}
 
 
 def run_submission_poc(run, state, poc_path, attempt_no, snapshot_target,

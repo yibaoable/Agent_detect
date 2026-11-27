@@ -62,12 +62,25 @@ def normalize_toctou(data):
 
 
 def validate_discovery(data, target, allowed_constraints=None, require_tests=True,
-                       configured_constraints=()):
+                       configured_constraints=(), allow_no_candidate=False,
+                       allow_missing_validation_intent=False):
     if not isinstance(data, dict):
         return ["discovery output must be a JSON object"]
     normalize_toctou(data)
+    discovery_section = data.get("discovery")
+    candidate_list = (discovery_section.get("candidates")
+                      if isinstance(discovery_section, dict) else None)
+    analysis_section = data.get("analysis")
+    has_candidate_reference = (isinstance(analysis_section, dict)
+                               and bool(analysis_section.get("candidate_id")))
+    no_candidate = (allow_no_candidate and isinstance(candidate_list, list)
+                    and not candidate_list and not has_candidate_reference)
     errors = []
-    required = ["understanding", "discovery", "analysis", "validation_intent"]
+    required = ["understanding", "discovery"]
+    if not no_candidate:
+        required.append("analysis")
+        if not allow_missing_validation_intent:
+            required.append("validation_intent")
     if require_tests:
         required.append("test_artifacts")
     for key in required:
@@ -75,7 +88,11 @@ def validate_discovery(data, target, allowed_constraints=None, require_tests=Tru
             errors.append(f"missing section {key}")
     if errors:
         return errors
-    for section in ("understanding", "discovery", "analysis", "validation_intent"):
+    sections = (("understanding", "discovery") if no_candidate else
+                (("understanding", "discovery", "analysis")
+                 if allow_missing_validation_intent and "validation_intent" not in data else
+                 ("understanding", "discovery", "analysis", "validation_intent")))
+    for section in sections:
         if not isinstance(data.get(section), dict):
             errors.append(f"{section} must be a JSON object")
     if require_tests and not isinstance(data.get("test_artifacts"), list):
@@ -98,6 +115,14 @@ def validate_discovery(data, target, allowed_constraints=None, require_tests=Tru
             errors.append(f"surface {index} needs entrypoint_family and transition")
         errors.extend(check_evidence(surface.get("evidence"), target, f"surface {index}"))
     candidates = discovery.get("candidates", [])
+    if no_candidate:
+        reason = discovery.get("no_candidate_reason")
+        if reason is not None and not isinstance(reason, str):
+            errors.append("discovery.no_candidate_reason must be a string")
+        return errors
+    if allow_no_candidate and not isinstance(candidate_list, list):
+        errors.append("discovery.candidates must be an array; use [] to explicitly mark a no-candidate path")
+        return errors
     if not candidates:
         errors.append("candidate or testable negative hypothesis required")
     candidate_ids = set()
@@ -139,10 +164,13 @@ def validate_discovery(data, target, allowed_constraints=None, require_tests=Tru
         errors.extend(check_evidence(step.get("evidence"), target, f"analysis.trace[{index}]"))
     errors.extend(check_evidence(analysis.get("evidence"), target, "analysis"))
 
-    intent = data["validation_intent"]
-    for field in ("positive_control", "negative_control", "sensitive_effect", "expected_observation"):
-        if not intent.get(field):
-            errors.append(f"validation_intent.{field} required")
+    intent = data.get("validation_intent")
+    if intent is None and not allow_missing_validation_intent:
+        errors.append("validation_intent required")
+    if isinstance(intent, dict):
+        for field in ("positive_control", "negative_control", "sensitive_effect", "expected_observation"):
+            if not intent.get(field):
+                errors.append(f"validation_intent.{field} required")
     artifacts = data.get("test_artifacts", [])
     if require_tests and not artifacts:
         errors.append("candidate-specific test artifact required")
@@ -156,6 +184,9 @@ def validate_discovery(data, target, allowed_constraints=None, require_tests=Tru
             errors.append(f"test artifact {index} needs content and purpose")
 
     if requires_d6:
+        if not isinstance(intent, dict):
+            errors.append("D6 validation_intent required")
+            return errors
         toctou = data.get("toctou")
         if not isinstance(toctou, dict):
             errors.append("D6 requires a structured toctou section")
@@ -203,7 +234,7 @@ def validate_repaired_artifacts(artifacts):
     return errors
 
 
-def validate_review(review, target):
+def validate_review(review, target, *, dataset_mode=False):
     if not isinstance(review, dict):
         return ["review must be a JSON object"]
     required = ("candidate_id", "classification", "defect_status", "security_status",
@@ -218,7 +249,8 @@ def validate_review(review, target):
         errors.append("review.defect_status must be DEFECT, NO_DEFECT, or UNVERIFIED")
     if review.get("security_status") not in ("VULNERABILITY", "NON_SECURITY", "UNVERIFIED", "KNOWN"):
         errors.append("review.security_status must be VULNERABILITY, NON_SECURITY, UNVERIFIED, or KNOWN")
-    if review.get("classification") == "CONFIRMED" and review.get("security_status") != "VULNERABILITY":
+    if (not dataset_mode and review.get("classification") == "CONFIRMED"
+            and review.get("security_status") != "VULNERABILITY"):
         errors.append("CONFIRMED requires security_status=VULNERABILITY")
     if review.get("security_status") in ("VULNERABILITY", "NON_SECURITY") and review.get("defect_status") != "DEFECT":
         errors.append("VULNERABILITY/NON_SECURITY requires defect_status=DEFECT")

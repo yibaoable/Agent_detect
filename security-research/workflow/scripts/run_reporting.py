@@ -3,12 +3,221 @@ import json
 import hashlib
 import os
 import re
+import shutil
 
 import yaml
 from pathlib import Path
 
 from .workflow_utils import write_json
 from .scheduler_policy import default_progress, high_priority_unverified
+
+
+DATASET_REPORT_TEMPLATE = """# {title}
+
+## Summary
+{summary}
+
+## Details
+{details}
+
+### Location
+{locations}
+
+### Detection constraint
+{constraint}
+
+## PoC
+{poc}
+
+## Impact
+{impact}
+"""
+
+
+def export_dataset_candidate(run, state, finding, discovery, dynamic, review, round_dir):
+    """Write the stable per-candidate dataset artifact bundle from engine records."""
+    import re as _re
+
+    candidate_id = str(finding.get("id") or "candidate")
+    safe_id = _re.sub(r"[^A-Za-z0-9_.-]+", "-", candidate_id).strip("-") or "candidate"
+    directory = Path(run) / "dataset-findings" / f"{finding.get('constraint', 'unknown')}-{safe_id}"
+    directory.mkdir(parents=True, exist_ok=True)
+    candidate = next((item for item in discovery.get("discovery", {}).get("candidates", [])
+                      if item.get("candidate_id") == candidate_id), {})
+    analysis = discovery.get("analysis", {})
+    evidence = review.get("evidence") or candidate.get("evidence") or []
+    if isinstance(evidence, dict):
+        evidence = [evidence]
+    evidence = [part for item in evidence for part in (item if isinstance(item, list) else [item])]
+    def function_at(path, line):
+        if not line:
+            return None
+        source_root = Path(state.get("target", ""))
+        file_path = source_root / str(path)
+        try:
+            lines = file_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            return None
+        if file_path.suffix == ".py":
+            try:
+                import ast
+                tree = ast.parse("\n".join(lines))
+                found = []
+                for node in ast.walk(tree):
+                    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.lineno <= line <= getattr(node, "end_lineno", node.lineno):
+                        found.append((node.lineno, node.name))
+                return max(found)[1] if found else "module scope"
+            except (SyntaxError, ValueError):
+                pass
+        # For common source languages, return the nearest enclosing declaration.
+        patterns = (r"\b(?:async\s+)?function\s+([\w$]+)\s*\(",
+                    r"\b([\w$]+)\s*:\s*(?:async\s*)?function\s*\(",
+                    r"\b(?:const|let|var)\s+([\w$]+)\s*=\s*(?:async\s*)?\([^)]*\)\s*=>",
+                    r"\bfunc\s+(?:\([^)]*\)\s*)?([A-Za-z_]\w*)\s*\(",
+                    r"\bfn\s+([A-Za-z_]\w*)\s*(?:<[^>]*>)?\s*\(",
+                    r"^\s*def\s+(?:self\.)?([A-Za-z_]\w*)\s*\(",
+                    r"\bfunction\s*&?\s*([A-Za-z_]\w*)\s*\(",
+                    r"^\s*(?:(?:public|private|protected|static|async|override|export|default|final|virtual|synchronized)\s+)*([A-Za-z_$~][\w$~]*)\s*\([^;{}]*\)\s*(?::\s*[\w<>\[\]|&?., ]+)?\s*\{")
+        for current in range(min(line, len(lines)), 0, -1):
+            text = lines[current - 1]
+            for pattern in patterns:
+                match = _re.search(pattern, text)
+                if match and (match.lastindex is None or match.group(1) not in
+                              {"if", "for", "while", "switch", "catch", "return", "throw"}):
+                    return match.group(1) if match.lastindex else f"route handler at line {current}"
+        return "module scope"
+
+    locations = []
+    for item in evidence:
+        if not isinstance(item, dict) or not item.get("path"):
+            continue
+        raw_lines = item.get("lines") or []
+        if isinstance(raw_lines, int):
+            lines = [raw_lines]
+        elif isinstance(raw_lines, str):
+            lines = [int(value) for value in _re.findall(r"\d+", raw_lines)]
+        elif isinstance(raw_lines, list):
+            lines = [value for value in raw_lines if isinstance(value, int)]
+        else:
+            lines = []
+        line = lines[0] if lines else None
+        locations.append({"file": item["path"], "line": line,
+                          "function": item.get("function") or item.get("symbol") or function_at(item["path"], line) or "function not identified"})
+    if not locations:
+        locations = [{"file": "not identified", "line": None, "function": "not identified"}]
+    location_text = "\n".join(
+        f"- `{item['file']}` — `{item['function']}`" +
+        (f" (line {item['line']})" if item["line"] else "") for item in locations)
+    claim = (candidate.get("suspected_failure") or candidate.get("claim") or
+             candidate.get("summary") or candidate.get("description") or
+             "Candidate issue identified by source analysis.")
+    status = review.get("classification", finding.get("status", "UNVERIFIED"))
+    summary = (f"**{status}** — {claim}\n\n"
+               f"Trigger/path: {candidate.get('transition') or 'See the source trace below.'}\n\n"
+               f"Detection constraint: {finding.get('constraint')}.")
+    trace = analysis.get("trace") or []
+    trace_text = "\n".join(
+        f"- {step.get('component', 'Execution step')}: {step.get('authorization', '')} "
+        f"Evidence: `{(step.get('evidence') or {}).get('path', 'unknown')}` "
+        f"{(step.get('evidence') or {}).get('lines', [])}"
+        for step in trace if isinstance(step, dict))
+    details = "\n\n".join(filter(None, [
+        f"Principal: {analysis.get('principal') or candidate.get('principal') or 'Not established in the analysis.'}",
+        f"Resource: {analysis.get('resource') or candidate.get('resource') or 'Not specified.'}",
+        f"Authorization basis: {analysis.get('authorization_basis') or review.get('authorization_semantics') or 'Not established.'}",
+        f"Execution sink: {analysis.get('sink') or candidate.get('sink') or 'Not specified.'}",
+        "Source trace:\n" + trace_text if trace_text else "",
+        "Semantic review: " + str(review.get("authorization_semantics") or "No separate semantic explanation recorded.")]))
+    artifacts = discovery.get("test_artifacts", [])
+    poc_items = []
+    for artifact in artifacts:
+        rel = artifact.get("path") if isinstance(artifact, dict) else None
+        if rel:
+            src = Path(run) / rel
+            if src.is_file():
+                dst = directory / "poc" / src.name
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src, dst)
+                poc_items.append(f"- `{dst.relative_to(directory).as_posix()}` — {artifact.get('purpose', 'constructed trigger/control test')}")
+    if not poc_items:
+        poc_items.append("No runnable PoC artifact was produced for this candidate.")
+    poc_items.append(f"Validation status: **{status}**; dynamic evidence valid: **{bool(dynamic.get('evidence_valid'))}**.")
+    if (state.get("dataset_mode")):
+        poc_items.append("PoC trigger confirmed: " + str(bool(dynamic.get("evidence_valid")) and
+            bool(dynamic.get("results")) and all(x.get("dataset_poc_triggered") is True
+                for x in dynamic.get("results", []))))
+    else:
+        poc_items.append("Observed control effects: " + json.dumps(dynamic.get("control_effects", {}), ensure_ascii=False))
+    for result in dynamic.get("results", []):
+        poc_items.append("Attempt result: " + json.dumps({key: result.get(key) for key in
+            ("exit_code", "reported_test_count", "target_unchanged", "dataset_poc_triggered",
+             "control_observations", "control_effects", "network_isolation", "runner_error")
+            if key in result}, ensure_ascii=False))
+    if dynamic.get("failure_reason") or review.get("completion_blockers"):
+        poc_items.append("Failure/unresolved reason: " + str(dynamic.get("failure_reason") or "; ".join(review.get("completion_blockers", []))))
+    impact = review.get("impact") or review.get("impact_assessment")
+    if not impact:
+        if status == "CONFIRMED":
+            kind = "confirmed security vulnerability" if review.get("security_status") == "VULNERABILITY" else "confirmed functional defect"
+            impact = ("The executed PoC triggered the source-supported issue affecting the path described above. "
+                      f"The engine classified the candidate as a {kind}.")
+        elif analysis.get("sink"):
+            impact = ("Inference from source analysis only: if the suspected path is reachable as described, "
+                      f"it can affect {analysis.get('sink')}. This impact was not dynamically confirmed.")
+        else:
+            impact = "Impact was not established by the available source and dynamic evidence."
+    report = DATASET_REPORT_TEMPLATE.format(title=f"{candidate_id}: {claim}", summary=summary,
+        details=details, locations=location_text,
+        constraint=f"`{finding.get('constraint')}`", poc="\n".join(poc_items), impact=impact)
+    report_path = directory / "report.md"
+    report_path.write_text(report, encoding="utf-8")
+    event_path = Path(run) / "events.jsonl"
+    trajectory_lines = [f"# Candidate trajectory: {candidate_id}", "",
+        f"Repository: `{(state.get('dataset_mode') or {}).get('repository', '')}`",
+        f"Revision: `{(state.get('dataset_mode') or {}).get('revision', state.get('target_commit', ''))}`",
+        f"Constraint: `{finding.get('constraint')}`", f"Round: `{review.get('round', '') or finding.get('round', '')}`", "",
+        "This is the observable execution record (prompts, tool events, commands, and outputs); private model reasoning is not available in Codex artifacts.", ""]
+    codex_events = []
+    if event_path.is_file():
+        for line in event_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            scoped = (event.get("constraint") == finding.get("constraint") and
+                      event.get("round") == review.get("round"))
+            if scoped:
+                trajectory_lines.append("```json\n" + json.dumps(event, ensure_ascii=False, indent=2) + "\n```")
+                trajectory_lines.append("")
+                if event.get("event") == "codex_started" and event.get("event_stream"):
+                    codex_events.append(event)
+    for record in codex_events:
+        stream = Path(run) / record["event_stream"]
+        trace = stream.with_suffix(".trajectory.md")
+        prompt = Path(run) / (record.get("prompt_path") or "")
+        trajectory_lines.extend([f"Raw Codex JSONL: `{stream.relative_to(run).as_posix()}`",
+                                 f"Codex stderr: `{record.get('stderr_path', 'not recorded')}`", ""])
+        if prompt.is_file():
+            trajectory_lines.extend([f"## Prompt: {prompt.relative_to(run).as_posix()}", "",
+                "```text", prompt.read_text(encoding="utf-8", errors="replace"), "```", ""])
+        if trace.is_file():
+            trajectory_lines.extend([f"## Observable tool trace: {trace.relative_to(run).as_posix()}", "",
+                trace.read_text(encoding="utf-8", errors="replace"), ""])
+    round_dir = Path(round_dir)
+    for path in sorted((Path(run) / "logs" / str(finding.get("constraint"))).glob(
+            f"round-{review.get('round', 0):02d}-attempt-*-test-*.stdout")):
+        trajectory_lines.extend([f"## Dynamic test output: {path.relative_to(run).as_posix()}", "",
+            "```text", path.read_text(encoding="utf-8", errors="replace"), "```", ""])
+    trajectory_path = directory / "trajectory.md"
+    trajectory_path.write_text("\n".join(trajectory_lines), encoding="utf-8")
+    finding_record = {**finding, "repository": (state.get("dataset_mode") or {}).get("repository"),
+        "revision": (state.get("dataset_mode") or {}).get("revision", state.get("target_commit")),
+        "constraint": finding.get("constraint"), "classification": status,
+        "locations": locations, "report": "report.md", "trajectory": "trajectory.md"}
+    finding_path = directory / "finding.json"
+    write_json(finding_path, finding_record)
+    return {"directory": str(directory.relative_to(run)), "finding": str(finding_path.relative_to(run)),
+            "report": str(report_path.relative_to(run)), "trajectory": str(trajectory_path.relative_to(run))}
 
 
 def next_action(work, run_status):
@@ -404,7 +613,7 @@ def render_confirmed_report(run, state, constraint, round_no, discovery, dynamic
     confidence = review.get("confidence")
     lines = [
         "<!-- INTERNAL EVIDENCE REPORT: do not submit this file to maintainers. -->",
-        f"# 已确认：{candidate.get('mechanism_key', candidate_id).replace('_', ' ').capitalize()}",
+        f"# 已确认{'漏洞' if review.get('security_status') == 'VULNERABILITY' else '缺陷'}：{candidate.get('mechanism_key', candidate_id).replace('_', ' ').capitalize()}",
         "",
         f"> 本报告由 Agent_detect Orchestrator 根据本轮源码分析、动态运行记录和语义复核生成。结论范围限定在固定源码快照及下述本地验证条件。",
         "",
@@ -420,7 +629,7 @@ def render_confirmed_report(run, state, constraint, round_no, discovery, dynamic
         f"- **敏感效果：** {candidate.get('sink', analysis.get('sink', '未记录'))}",
         f"- **候选/分析记录：** {_report_run_link(report, run, discovery_rel)}；复核：{_report_run_link(report, run, review_rel)}；动态结果：{_report_run_link(report, run, dynamic_rel)}",
         "",
-        "## 漏洞摘要",
+        "## 问题摘要",
         "",
         str(candidate.get("suspected_failure", "未记录候选描述")),
         "",

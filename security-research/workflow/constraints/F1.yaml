@@ -3,27 +3,48 @@ name: Final-effect authority coverage
 family: F1
 invariant: >-
   Every sensitive effect must be authorized for the authenticated caller, action, final resolved
-  target, tenant/context and credential; all reachable paths preserve equivalent policy.
+  target, tenant/context and credential; all reachable paths preserve equivalent policy. Authority
+  must also survive context reuse, credential propagation, configuration changes, serialization
+  and resume without losing principal, scope, target, policy or generation bindings.
 security_property: >-
   Every sensitive effect must be authorized for the authenticated caller, action, final resolved
   target, tenant/context and credential. Authority must come from caller grants or a verified
   delegation/share relation; every reachable resolver and dispatcher must preserve the same
-  predicate and unknown policy state must fail closed.
+  predicate and unknown policy state must fail closed. Cached, delegated or restored authority is
+  valid only when its issuer, principal, audience, purpose, scope, runtime and policy generation
+  remain bound to the current action and final sink. Configuration or serialized state is in scope
+  when it changes that authorization decision or the capability being exercised.
+absorbed_scopes:
+  - from: F2
+    scope: Reused, cached, delegated or resumed context that can change principal, scope, runtime, target or authority at a sensitive sink; include reproducible context/state corruption on a path to a final effect.
+  - from: F3
+    scope: Credential/assertion provenance, audience, destination, identity source or child-process inheritance when it supplies or changes authority; include exposure of authority-bearing secrets.
+  - from: F5
+    scope: Authorization policy and executor parsing, normalization, alias resolution and final-target equivalence, including mismatches that cause an unauthorized effect.
+  - from: F6
+    scope: Configuration, integrity, argv or resource-namespace changes that alter authorization policy or a sensitive capability target.
+  - from: F7
+    scope: Serialization, restore, type conversion or identity-key behavior that can drop or broaden authorization fields or corrupt data consumed by a sensitive effect.
 program_model:
-  entities: [principal, action, request_selector, resource, capability, tenant, credential, policy_state, sink]
-  relations: [selector_to_resolver, resolver_to_final_object, caller_to_target_relation, capability_alias_or_transform, guard_dominance, policy_state_to_decision, decision_to_sink]
+  entities: [principal, action, request_selector, resource, capability, tenant, credential, identity_assertion, cache_key, persisted_state, runtime, config, policy_state, sink]
+  relations: [selector_to_resolver, resolver_to_final_object, caller_to_target_relation, capability_alias_or_transform, credential_to_recipient, context_to_reuse, serialize_restore, integrity_to_use, guard_dominance, policy_state_to_decision, decision_to_sink]
   sinks: [file, database, network, tool, agent_run, secret_decryption]
-shared_workflows: [authority_credential_provenance, policy_execution_equivalence]
+shared_workflows: [authority_credential_provenance, policy_execution_equivalence, state_context_lifecycle, configuration_serialization_provenance]
 detection_procedure:
   - Start at sensitive effects and trace backward to the final object/capability and authority tuple.
   - Resolve request selectors, aliases, transforms, namespaces, credential references and all dispatchers.
   - Compare caller/tenant/share predicates and policy state on every path; record the exact final sink.
+  - Compare policy-side and executor-side parsing, normalization, composition, alias resolution and final target; confirm the checked identity is the one consumed at the sink.
+  - Follow cached, delegated and resumed context from its creation and integrity checks to its current principal, runtime, policy generation and final use.
+  - Track credential/assertion issuer, audience, purpose, destination, lifetime and scope through redirects, serialization and child-process environments when these values grant authority.
   - Apply the L2-specific proof obligation below, then run a local authorized/unauthorized differential.
 violation_conditions:
   - A caller-controlled selector reaches a foreign object without an equivalent caller/tenant/share predicate.
   - Target owner, service principal, client metadata or an opaque credential reference is promoted to caller authority without a verified grant/delegation.
   - A null/unknown principal selects a global/owner branch, or an invalid/unknown policy collapses to allow.
   - Any alternate dispatcher, transformed capability, route or decorator broadens or omits the effective guard.
+  - A cache key, resumed context, credential assertion, child-process environment or restored value drops a principal/scope/runtime/generation binding and thereby reaches a sensitive effect with broader authority.
+  - Lower-trust configuration, argv construction, resource resolution or serialization can change the authorization policy or the final authorized target without mandatory integrity validation.
 false_positive_checks:
   - Confirm product-defined public resources, explicit sharing, service principals and delegated scopes.
   - Check for an independent downstream ACL or atomic scoped query that binds the final object.
@@ -42,6 +63,25 @@ l2_patterns:
   - MECH-AUTH-DECORATOR-ACTION-BROADENING: declared action must not become wildcard authority.
   - MECH-FAIL-OPEN-UNKNOWN-POLICY: invalid/unknown policy must not become allow.
   - MECH-CLIENT-AUTHORITY-METADATA: client claims/metadata are not grants absent verification.
+  - MECH-DELEGATED-SCOPE-LOSS: wrappers, workers and delegated capabilities preserve the caller's authority ceiling.
+  - MECH-CONNECTION-SCOPE-KEY-OMISSION: reused connections or context keys include the principal and scope that authorize the final effect.
+  - MECH-RESUME-OWNER-RUNTIME-MISMATCH: resumed privileged work binds the current owner and runtime before effect execution.
+  - MECH-RESUME-STATE-INTEGRITY: restored state cannot supply or broaden authority without integrity validation and reauthorization.
+  - MECH-CACHE-AUTHORITY-KEY: cached authority is keyed and invalidated by its complete principal, scope, resource and policy generation.
+  - MECH-CREDENTIAL-DESTINATION-BINDING: authority-bearing credentials are delivered only to the authorized consumer and destination.
+  - MECH-AUDIENCE-TARGET-CONFUSION: verified audience equals the actual authority consumer.
+  - MECH-IDENTITY-CLAIM-BINDING: identity claims bind trusted issuer, principal, recipient, purpose and lifetime.
+  - MECH-AUTH-SOURCE-PRINCIPAL: authoritative principal comes from verified authentication state, not caller metadata.
+  - MECH-PROCESS-ENV-CREDENTIAL-INHERITANCE: child processes receive only credentials required and authorized for their execution.
+  - MECH-AGENT-WRITABLE-SECURITY-CONFIG: lower-trust actors cannot change configuration that governs sensitive authorization.
+  - MECH-SECURITY-POLICY-CONFIG-MUTATION: runtime policy updates are authorized by explicit fields and actions.
+  - MECH-OPTIONAL-INTEGRITY-GATE: integrity checks for authority-bearing policy/configuration are mandatory.
+  - MECH-INTEGRITY-CHECK-INPUT-MISMATCH: checked policy/configuration identity and bytes equal those used for the authorization decision.
+  - MECH-UNTRUSTED-CONFIG-RUNTIME-ARGV: configuration cannot broaden privileged arguments or execution targets.
+  - MECH-RESOURCE-ID-NAMESPACE-ESCAPE: final resolved resources remain within the caller's authorized namespace.
+  - MECH-SERIALIZED-POLICY-FIELD-LOSS: serialization and restore preserve restrictive authorization fields and defaults.
+  - MECH-AUTHORITY-DESERIALIZATION-TYPE-CONFUSION: untrusted decoded values cannot become privileged policy or capability objects.
+  - MECH-AUTHORITY-IDENTITY-KEY-AMBIGUITY: authority keys encode the complete identity/context tuple unambiguously.
 typical_trigger_paths:
   - request selector -> unscoped resolver -> foreign object -> read/write/execute
   - target/credential metadata -> authority construction -> tool or network sink

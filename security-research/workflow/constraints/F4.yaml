@@ -3,25 +3,45 @@ name: Approval decision and final action consistency
 family: F4
 invariant: >-
   Approval or denial binds the exact trusted pending action and all protected effects are blocked
-  until approval; denied or changed actions cannot reach execution.
+  until approval; denied or changed actions cannot reach execution. The binding remains intact
+  through credential verification, configuration/integrity checks, serialization, restore and resume.
 security_property: >-
   The trusted approval or denial decision must bind the exact pending action set, parameters,
   target, principal and state generation that reaches execution. No protected side effect may
-  occur before approval; denial must remove or block the associated action.
+  occur before approval; denial must remove or block the associated action. Approval state and
+  control messages must retain verified provenance and integrity, and the dispatched action must
+  be the same action represented by the approved snapshot after any persistence or restoration.
+absorbed_scopes:
+  - from: F2
+    scope: Context reuse or resume that changes the principal, runtime, target or generation of a pending approved action, including reproducible state defects that change the eventual action.
+  - from: F3
+    scope: Approver/event credential and identity provenance that determines whether an approval or denial is trusted.
+  - from: F5
+    scope: Approval-side and executor-side parsing, normalization, action composition and target resolution when they can change the action that reaches execution.
+  - from: F6
+    scope: Integrity of approval/control messages, approval configuration, process arguments and artifacts that determine the approved effect.
+  - from: F7
+    scope: Serialization, restoration or type conversion that changes the approved action, parameters, target or decision, including reproducible action-state corruption.
 program_model:
-  entities: [principal, pending_event, approval_snapshot, action, parameters, target, decision, state_generation, effect]
-  relations: [create_pending, serialize, present, approve, deny, restore, filter, dispatch, side_effect]
-shared_workflows: [state_context_lifecycle, approval_execution_binding]
+  entities: [principal, approver_assertion, pending_event, approval_snapshot, action, parameters, target, decision, state_generation, config, artifact, integrity_gate, runtime, effect]
+  relations: [create_pending, verify_approver, serialize, integrity_check, present, approve, deny, restore, resume, filter, argument_construction, dispatch, side_effect]
+shared_workflows: [state_context_lifecycle, approval_execution_binding, authority_credential_provenance, configuration_serialization_provenance, policy_execution_equivalence]
 detection_procedure:
   - Reconstruct the approval state machine from pending action creation through UI/event, persistence, decision and dispatch.
   - Compare action identity, parameters, target, principal and generation in the approved snapshot with the executed request.
+  - Compare the action and target evaluated at approval with the parsed, normalized and resolved action consumed by the executor; preserve equivalence through composition and dispatch.
   - Trace every denial and preapproval path to tool invocation, resource loading, network access or other effect.
   - Check event authenticity, replay, resume and mutation between approval and use; design deterministic local controls.
+  - Verify approver identity, event/control-channel provenance and integrity before applying the decision.
+  - Follow approval snapshot serialization/restoration and configuration-to-argv/artifact paths; compare the checked and executed action, target and state generation.
 violation_conditions:
   - Approval is untrusted, replayable, stale or bound to a different/broader action than the one executed.
   - Denied actions remain in the final dispatch set or are executed by an alternate path.
   - Client-authored actions bypass trusted pending state.
   - An externally observable/sensitive effect occurs before the approval gate.
+  - Reused or resumed context changes the approver, principal, runtime, target or generation without obtaining a fresh decision bound to that action.
+  - A lower-trust control message, configuration update or artifact alters the decision or dispatched action after approval, or its integrity gate checks different data.
+  - Serialization, defaulting or type coercion changes the approved action set, parameters, recipient, target or DENY outcome during restore.
 false_positive_checks:
   - Confirm approval granularity and documented automatic/read-only actions for the active mode.
   - Verify immutable snapshot semantics, authenticated event source and replay protection.
@@ -35,6 +55,12 @@ l2_patterns:
   - MECH-CLIENT-AUTHORED-ACTION-DISPATCH: dispatch must derive from trusted pending state.
   - MECH-CONSENT-TRANSACTION-BINDING: consent binds the browser/server transaction and recipient.
   - MECH-PREAPPROVAL-SIDE-EFFECT: all protected effects are dominated by approval.
+  - MECH-APPROVAL-CONTROL-CHANNEL-PROVENANCE: control messages are authenticated and bound to the pending task and decision.
+  - MECH-APPROVAL-RESUME-GENERATION-BINDING: resumed approval state matches the current principal, runtime, target and generation or requires fresh approval.
+  - MECH-APPROVAL-CONFIG-ARGV-INTEGRITY: configuration and process arguments cannot change the approved effect after the integrity check.
+  - MECH-APPROVAL-SERIALIZED-SNAPSHOT-INTEGRITY: serialized and restored snapshots preserve the exact approved action, parameters, target and decision.
+  - MECH-APPROVAL-TYPE-PROVENANCE: decoded approval data cannot be coerced into a broader or different dispatch object.
+  - MECH-APPROVER-CREDENTIAL-PROVENANCE: the approver assertion is verified for its issuer, principal, audience, purpose and lifetime.
 typical_trigger_paths:
   - pending action -> incomplete/stale approval snapshot -> resumed dispatcher -> different action
   - client event or DENY outcome -> weak filtering -> final tool dispatch

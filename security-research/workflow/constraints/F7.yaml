@@ -1,38 +1,45 @@
 id: F7
-name: Serialization and type provenance
+name: Non-authority serialization and schema correctness
 family: F7
 invariant: >-
-  Serialization, restore, key construction and deserialization preserve security-relevant fields,
-  identity and type; missing or ambiguous data cannot gain authority or disclose secrets.
+  Serialization, import, migration and deserialization preserve the schema and semantics of
+  non-authority data. If lost or coerced data can broaden authority, alter an approval decision or
+  disclose a secret, evaluate it under F1, F4 or F3 respectively.
 security_property: >-
-  Serialization, import, restore, cache-key construction and deserialization must preserve the
-  security-relevant identity, policy fields and type of the original value. Missing, ambiguous or
-  attacker-controlled fields must not gain authority or disclose secrets.
+  Non-authority data retains its intended fields, types and version semantics across encoding,
+  persistence and restoration so import/export does not corrupt or misroute ordinary application
+  state. Identity keys for isolated non-authority context state belong to F2; authority-bearing
+  identity and policy fields belong to F1; pending approval snapshots belong to F4.
+consolidated_into:
+  - target: F1
+    scope: Reproducible serialization, schema, migration or type-conversion defects in data consumed by final effects, including authority-bearing policy, principal, credential, capability and key fields.
+  - target: F4
+    scope: Approval snapshot, decision, action, parameter and target fields whose loss or coercion changes a pending transaction.
+  - target: F3
+    scope: Secret material exposed by persistence, import, export or serialization across a trust boundary; detect through F1's dataset scope.
+  - target: F2
+    scope: Ambiguous identity keys that alias non-authority execution contexts.
 program_model:
-  entities: [source_object, schema, serializer, wire_value, identity_tuple, deserializer, default_value, restored_object, secret, sink]
-  relations: [encode, omit, redact, key, decode, type_coerce, default, restore, consume]
-shared_workflows: [configuration_serialization_provenance, state_context_lifecycle, authority_credential_provenance]
+  entities: [source_value, schema, serializer, wire_value, version, deserializer, default_value, restored_value]
+  relations: [encode, omit, migrate, decode, type_coerce, default, restore, consume]
+shared_workflows: [configuration_serialization_provenance, state_context_lifecycle]
 detection_procedure:
-  - Compare source and restored schemas for security-relevant fields, defaults, types, identity and secret handling.
-  - Trace omitted/renamed fields and coercions to downstream capability or policy activation.
-  - Inspect composite key encoding for injectivity and verify the same derivation is used for read/write/delete.
-  - Check secret boundaries across logs, persistence, export/import and process/network sinks.
+  - Compare source and restored schemas, versions, defaults and types for non-authority application data.
+  - Trace omitted, renamed or coerced fields to their ordinary business-logic consumers and reproduce corruption or compatibility failures.
+  - Check migration behavior across supported schema versions and malformed inputs using local fixtures.
+  - Route authority changes to F1, approval-transaction changes to F4, secret disclosure to F3 and context-key collisions to F2.
 violation_conditions:
-  - Restore/import drops a restrictive field and a permissive default broadens authority.
-  - Deserialization or type coercion promotes an untrusted shape/value into a privileged object.
-  - Secret is serialized across a lower-trust boundary without required redaction or protection.
-  - Ambiguous tuple encoding aliases distinct principals/contexts to the same protected key.
+  - Import, migration or deserialization drops or changes non-authority data and causes a reproducible functional defect.
+  - A non-privileged input is decoded into an incompatible ordinary application type and breaks expected processing.
+  - Schema-version ambiguity causes records to be silently misinterpreted or lost.
 false_positive_checks:
-  - Confirm omitted fields are not security-relevant and defaults do not broaden capabilities.
-  - Verify schema versioning, validation, authenticated provenance and fail-closed migration behavior.
-  - Ensure components are server-generated or injectively encoded and keys bind the full authority context.
-  - Check secrets are intentionally shared with a trusted consumer under documented policy.
+  - Confirm the omitted field is intentionally optional and defaults preserve documented behavior.
+  - Verify supported schema versions, validation and migration compatibility.
+  - Confirm the affected fields do not carry authority, approval state or secrets; otherwise transfer to F1, F4 or F3.
 l2_patterns:
-  - MECH-SERIALIZED-POLICY-FIELD-LOSS: restoration must preserve restrictive security fields.
-  - MECH-DESERIALIZATION-TYPE-CONFUSION: decoded types must not cross trust boundaries unchecked.
-  - MECH-SECRET-SERIALIZATION-BOUNDARY-GAP: secrets require protection/redaction across serialization.
-  - MECH-UNSERIALIZED-IDENTITY-KEY: composite identity keys must be unambiguous and complete.
+  - MECH-NONAUTH-SERIALIZED-FIELD-LOSS: non-authority application fields survive supported serialization and migration paths.
+  - MECH-NONPRIVILEGED-DESERIALIZATION-TYPE-SAFETY: decoded ordinary data retains the expected application type.
+  - MECH-SCHEMA-VERSION-MIGRATION-DRIFT: version migration does not silently reinterpret or discard supported data.
 typical_trigger_paths:
-  - restrictive config -> export/import omits field -> permissive default -> capability enabled
-  - attacker-controlled serialized value -> coercion/type confusion -> privileged sink
-  - identity tuple -> ambiguous string key -> another context's state returned or mutated
+  - ordinary record -> export/import or migration -> field/default drift -> reproducible feature defect
+  - malformed serialized input -> type coercion -> incompatible business-logic value or data corruption

@@ -1,39 +1,41 @@
 id: F2
-name: Cross-execution-domain context reuse
+name: Non-authority execution-context isolation
 family: F2
 invariant: >-
-  Reused state and execution context must remain bound to the current principal, tenant, owner,
-  runtime and security-relevant generation unless an explicit sharing/delegation contract permits reuse.
+  Reused execution context and non-authority state remain isolated by principal, tenant, owner,
+  connection and runtime. If reuse changes authority over a sensitive effect, evaluate it under F1;
+  if it changes a pending approval transaction, evaluate it under F4.
 security_property: >-
-  A context, connection, cache entry, delegated capability or resumed execution may be reused
-  only when its principal, tenant, owner, runtime and security-relevant state match the current
-  execution or an explicit product-supported delegation/snapshot relation authorizes reuse.
+  Context reuse, cache lookup and runtime restoration must not mix unrelated execution state or
+  disclose one context's non-authority data to another. Authority-bearing cache keys, delegated
+  scope, credentials and privileged resume state belong to F1; pending approval state belongs to
+  F4. F2 covers residual context isolation and lifecycle defects that do not change either decision.
+consolidated_into:
+  - target: F1
+    scope: Context isolation, non-authority state corruption and lifecycle defects with a reproducible observed consequence, plus authority-bearing cache keys and restored state that changes privileged effects.
+  - target: F4
+    scope: Reuse or resume that changes the principal, runtime, target or generation of a pending approved action.
 program_model:
-  entities: [principal, tenant, context, connection, cache_key, delegated_scope, persisted_state, runtime, resume_loader, sink]
-  relations: [create, serialize, key, store, retrieve, delegate, resume, deliver, mutate]
-shared_workflows: [state_context_lifecycle, authority_credential_provenance, configuration_serialization_provenance]
+  entities: [principal, tenant, context, connection, cache_key, persisted_state, runtime, resume_loader, non_authority_data]
+  relations: [create, serialize, key, store, retrieve, resume, invalidate, deliver]
+shared_workflows: [state_context_lifecycle]
 detection_procedure:
   - Trace context creation through key construction, storage, lookup, serialization, delivery and final use.
-  - Compare identity/scope fields at creation and reuse; inspect TTL, invalidation and ownership checks.
-  - Follow resume from writable state through runtime reconstruction to host or tool effects.
-  - Test same-context reuse and cross-principal/tenant/runtime reuse with local controlled state.
+  - Classify whether a mismatch changes authorization or a pending approval; route those proof obligations to F1 or F4 rather than duplicating them here.
+  - For residual cases, compare non-authority state across principals, tenants, connections and runtimes; inspect TTL and invalidation.
+  - Exercise same-context and cross-context reuse with local controlled state, and verify that isolated state remains isolated.
 violation_conditions:
-  - Reuse key omits a security principal, tenant, connection or runtime discriminator.
-  - Wrapper/delegation drops a scope restriction or expands capability at a boundary.
-  - Resume trusts lower-integrity state to configure privileged execution without integrity or reauthorization.
-  - Cache validity outlives or is detached from the authority/resource generation it represents.
+  - A cache or context key aliases distinct non-authority execution contexts and returns or mutates the wrong context's state.
+  - Stale runtime state crosses an execution boundary and causes a reproducible lifecycle or functional defect without changing privileged authority.
+  - Context invalidation or ownership lifecycle is inconsistent and exposes or corrupts non-authority state.
 false_positive_checks:
-  - Verify intentional shared-service and delegated execution semantics and their bounded scope.
-  - Confirm keys are injective or omitted dimensions are invariant/server-generated.
-  - Check immutable, authenticated snapshots and whether current-policy revalidation is required.
-  - Ensure downstream sinks independently enforce owner, tenant and runtime boundaries.
+  - Verify intentional shared-service and product-defined context sharing.
+  - Confirm keys are injective for the state being isolated and omitted dimensions are invariant or irrelevant to authorization.
+  - Check immutable snapshots, TTL and invalidation semantics.
+  - If a cross-context flow reaches a protected resource or changes an authority decision, transfer the security proof obligation to F1; if it changes an approval transaction, use F4.
 l2_patterns:
-  - MECH-DELEGATED-SCOPE-LOSS: delegated/wrapper path must preserve the caller's ceiling.
-  - MECH-CONNECTION-SCOPE-KEY-OMISSION: connection identity key must include relevant principal/scope.
-  - MECH-RESUME-OWNER-RUNTIME-MISMATCH: resumed work must bind owner and runtime.
-  - MECH-RESUME-STATE-INTEGRITY: writable state is data, not authority.
-  - MECH-CACHE-AUTHORITY-KEY: cached authority must be keyed and invalidated by its full security context.
+  - MECH-NONAUTH-CONTEXT-KEY-COLLISION: context keys distinguish isolated execution state that does not carry authority.
+  - MECH-STALE-CONTEXT-LIFECYCLE: invalidation and runtime lifecycle prevent unrelated contexts from sharing stale state.
 typical_trigger_paths:
-  - caller -> wrapper/worker -> dropped scope -> delegated tool effect
-  - principal/context tuple -> lossy key -> shared cache/connection -> cross-user state read or mutation
-  - low-integrity persisted state -> resume loader -> privileged runtime configuration -> host effect
+  - context tuple -> lossy state key -> another execution's non-authority state returned or mutated
+  - expired or invalidated context -> stale runtime state -> reproducible lifecycle or functional defect

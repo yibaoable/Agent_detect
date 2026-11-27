@@ -1,0 +1,49 @@
+{
+  "source_dataset": "f1_f4_core_45",
+  "filter": "source_status in exported_verified/exported_with_missing_manifest_files and mount_source directory exists",
+  "total_cases": 45,
+  "included_cases": 32,
+  "excluded_cases": 13,
+  "total_repository_revisions": 31,
+  "included_repository_revisions": 24,
+  "source_status_counts": {
+    "exported_verified": 22,
+    "exported_with_missing_manifest_files": 2
+  },
+  "included_cases_by_family": {
+    "F4": 6,
+    "F7": 3,
+    "F1": 10,
+    "F6": 3,
+    "F2": 5,
+    "F5": 3,
+    "F3": 2
+  },
+  "excluded_case_ids": [
+    "ex-c40966e880bbceda",
+    "ex-930546e15842904e",
+    "ex-25f43326b2eafdab",
+    "ex-96d52a3a26546471",
+    "ex-27d5a0f9a87d1cfe",
+    "ex-7b6ae0c11aeec33b",
+    "ex-5b1951b0bb517ba2",
+    "ex-220d8e49b2277327",
+    "ex-0a3432657dea82c4",
+    "ex-352699bee0a6fc82",
+    "ex-c79b54c06d5210a8",
+    "ex-186b65af363e4d96",
+    "ex-7f881f108e790f4a"
+  ],
+  "partial_source_versions": [
+    {
+      "repository": "Mintplex-Labs/anything-llm",
+      "revision": "v1.16.1",
+      "source_error": "Mintplex-Labs/anything-llm@v1.16.1 lacks manifest source_files: ['server/middleware/index.js']"
+    },
+    {
+      "repository": "docker/mcp-gateway",
+      "revision": "v0.42.1",
+      "source_error": "docker/mcp-gateway@v0.42.1 lacks manifest source_files: ['pkg/servers/reload.go']"
+    }
+  ]
+}

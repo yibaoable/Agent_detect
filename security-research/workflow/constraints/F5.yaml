@@ -1,6 +1,11 @@
 id: F5
 name: Policy representation and execution equivalence
 family: F5
+consolidated_into:
+  - target: F1
+    scope: Policy-to-executor representation mismatch that changes authorization, final target or authority-bearing capability.
+  - target: F4
+    scope: Approval-to-executor representation mismatch that changes the approved action, arguments, recipient or final target.
 invariant: >-
   The target, route, origin, capability and request evaluated by policy must be semantically
   equivalent to what the executor consumes after parsing, normalization and resolution.
